@@ -1,0 +1,76 @@
+//! Structured error types and binding error codes for `zstd`.
+
+// Note: ERR_LIBRARY_NOT_FOUND (-1) and ERR_SYMBOL_NOT_FOUND (-2) are generated in `src/raw.lin`.
+
+pub const ERR_CONTEXT_CLOSED: I32 = -3
+pub const ERR_CONTENT_SIZE_UNKNOWN: I32 = -4
+pub const ERR_CONTENT_SIZE_ERROR: I32 = -5
+pub const ERR_ALLOCATION_FAILED: I32 = -6
+pub const ERR_ZSTD_FAILURE: I32 = -7
+pub const ERR_INVALID_ARGUMENT: I32 = -8
+
+/// Returns a human-readable symbolic name for a `zstd` error code.
+pub fun ErrorCodeName(code: I32) -> String {
+	match code {
+		-1 => "ERR_LIBRARY_NOT_FOUND"
+		-2 => "ERR_SYMBOL_NOT_FOUND"
+		-3 => "ERR_CONTEXT_CLOSED"
+		-4 => "ERR_CONTENT_SIZE_UNKNOWN"
+		-5 => "ERR_CONTENT_SIZE_ERROR"
+		-6 => "ERR_ALLOCATION_FAILED"
+		-7 => "ERR_ZSTD_FAILURE"
+		-8 => "ERR_INVALID_ARGUMENT"
+		_ => "ERR_UNKNOWN"
+	}
+}
+
+/// Structured error returned by `zstd` compression, decompression, and loader operations.
+pub struct ZstdError {
+	pub code: I32
+	pub rawCode: USize
+	pub message: String
+}
+
+def ZstdError {
+	/// Constructs a binding error with an explicit error code and message.
+	pub fun New(code: I32, message: String) -> ZstdError {
+		ZstdError{ code: code; rawCode: 0; message: message }
+	}
+
+	/// Wraps a dynamic library `LoadError` into a `ZstdError`.
+
+	pub fun FromLoadError(err: LoadError) -> ZstdError {
+		ZstdError{ code: err.code; rawCode: 0; message: err.message }
+	}
+
+	/// Wraps a native `libzstd` `size_t` error return code and its `ZSTD_getErrorName` message.
+
+	pub fun FromZstdCode(rawCode: USize, message: String) -> ZstdError {
+		ZstdError{ code: ERR_ZSTD_FAILURE; rawCode: rawCode; message: message }
+	}
+
+	/// Returns `true` if the `libzstd` shared library could not be loaded.
+
+	pub fun IsLibraryMissing(self) -> Bool {
+		self.code == ERR_LIBRARY_NOT_FOUND
+	}
+
+	/// Returns `true` if the operation was attempted on a closed `Compressor` or `Decompressor`.
+
+	pub fun IsContextClosed(self) -> Bool {
+		self.code == ERR_CONTEXT_CLOSED
+	}
+
+	/// Returns `true` if the frame header did not contain a known decompressed size.
+
+	pub fun IsContentSizeUnknown(self) -> Bool {
+		self.code == ERR_CONTENT_SIZE_UNKNOWN
+	}
+
+	/// Formats the error as a readable diagnostic string.
+
+	pub fun ToString(self) -> String {
+		let name = ErrorCodeName(self.code)
+		name + "(" + I64ToString(self.code as I64) + "): " + self.message
+	}
+}

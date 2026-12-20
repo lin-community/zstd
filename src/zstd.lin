@@ -1,0 +1,436 @@
+//! Idiomatic high-level Lin wrappers for `libzstd` built on the `bindgen`-generated `src/raw.lin`.
+
+import std.ffi
+
+// --- Internal Helpers ---
+
+fun LoadZstdApi(libPath: String) -> ^Api ! ZstdError {
+	match LoadApi(libPath) {
+		.Ok(api) => .Ok(api)
+		.Err(e) => .Err(ZstdError.FromLoadError(e))
+	}
+}
+
+fun ZstdErrFromCode(api: ^Api, rawCode: USize) -> ZstdError {
+	let msg = match api.GetErrorName(rawCode) {
+		.Some(p) => unsafe ffi.StringFromC(p)
+		.None => "unknown libzstd error"
+	}
+	ZstdError.FromZstdCode(rawCode, msg)
+}
+
+fun CopyBytesFromPtr(ptr: *ffi.CVoid, count: I64) -> List[U8] {
+	let out: List[U8] = []
+	if count <= 0 { return out }
+	let bytes = ptr as *U8
+	var i: I64 = 0
+	for i < count {
+		out.Push(unsafe bytes[i])
+		i += 1
+	}
+	out
+}
+
+fun StringToBytes(s: String) -> List[U8] {
+	let out: List[U8] = []
+	let n = s.Len()
+	if n <= 0 { return out }
+	fixed (s) {
+		let ptr = unsafe s.AsPtr()
+		var i: I64 = 0
+		for i < n {
+			out.Push(unsafe ptr[i])
+			i += 1
+		}
+	}
+	out
+}
+
+fun CompressWithApi(api: ^Api, cctx: ?*CCtx, src: List[U8], level: I32) -> List[U8] ! ZstdError {
+	let srcLen = src.Len()
+	let bound = api.CompressBound(srcLen as USize)
+	if api.IsError(bound) != 0 { return .Err(ZstdErrFromCode(api, bound)) }
+	var dstCap = bound as I64
+	if dstCap <= 0 {
+		dstCap = 1
+	}
+
+	let dstBuf = unsafe ffi.AllocBytes(dstCap)
+	defer {
+		unsafe ffi.Free(dstBuf)
+	}
+	let dstOpt: ?*ffi.CVoid = .Some(dstBuf)
+
+	var written: USize = 0
+	if srcLen == 0 {
+		let emptySrc: ?*ffi.CVoid = .Some(ffi.CStr("") as *ffi.CVoid)
+		match cctx {
+			.Some(_) => {
+				written = api.CompressCCtx(cctx, dstOpt, dstCap as USize, emptySrc, 0, level)
+			}
+			.None => {
+				written = api.Compress(dstOpt, dstCap as USize, emptySrc, 0, level)
+			}
+		}
+	} else {
+		fixed (src) {
+			let srcOpt: ?*ffi.CVoid = .Some((unsafe src.AsPtr()) as *ffi.CVoid)
+			match cctx {
+				.Some(_) => {
+					written = api.CompressCCtx(cctx, dstOpt, dstCap as USize, srcOpt, srcLen as USize, level)
+				}
+				.None => {
+					written = api.Compress(dstOpt, dstCap as USize, srcOpt, srcLen as USize, level)
+				}
+			}
+		}
+	}
+
+	if api.IsError(written) != 0 { return .Err(ZstdErrFromCode(api, written)) }
+
+	.Ok(CopyBytesFromPtr(dstBuf, written as I64))
+}
+
+fun FrameContentSizeWithApi(api: ^Api, src: List[U8]) -> U64 ! ZstdError {
+	let srcLen = src.Len()
+	if srcLen == 0 {
+		return .Err(ZstdError.New(ERR_CONTENT_SIZE_ERROR, "cannot inspect empty zstd frame"))
+	}
+	var size: U64 = 0
+	fixed (src) {
+		let srcOpt: ?*ffi.CVoid = .Some((unsafe src.AsPtr()) as *ffi.CVoid)
+		size = api.GetFrameContentSize(srcOpt, srcLen as USize)
+	}
+	if size == CONTENTSIZE_ERROR {
+		return .Err(ZstdError.New(ERR_CONTENT_SIZE_ERROR, "invalid or corrupted zstd frame header"))
+	}
+	if size == CONTENTSIZE_UNKNOWN {
+		return .Err(ZstdError.New(ERR_CONTENT_SIZE_UNKNOWN, "zstd frame content size is unknown; use DecompressWithCapacity"))
+	}
+	.Ok(size)
+}
+
+fun DecompressWithApiCapacity(api: ^Api, dctx: ?*DCtx, src: List[U8], dstCap: I64) -> List[U8] ! ZstdError {
+	let srcLen = src.Len()
+	if srcLen == 0 {
+		return .Err(ZstdError.New(ERR_CONTENT_SIZE_ERROR, "cannot decompress empty input"))
+	}
+	if dstCap < 0 {
+		return .Err(ZstdError.New(ERR_INVALID_ARGUMENT, "decompression capacity cannot be negative"))
+	}
+
+	var allocCap = dstCap
+	if allocCap == 0 {
+		allocCap = 1
+	}
+
+	let dstBuf = unsafe ffi.AllocBytes(allocCap)
+	defer {
+		unsafe ffi.Free(dstBuf)
+	}
+	let dstOpt: ?*ffi.CVoid = .Some(dstBuf)
+
+	var written: USize = 0
+	fixed (src) {
+		let srcOpt: ?*ffi.CVoid = .Some((unsafe src.AsPtr()) as *ffi.CVoid)
+		match dctx {
+			.Some(_) => {
+				written = api.DecompressDCtx(dctx, dstOpt, dstCap as USize, srcOpt, srcLen as USize)
+			}
+			.None => {
+				written = api.Decompress(dstOpt, dstCap as USize, srcOpt, srcLen as USize)
+			}
+		}
+	}
+
+	if api.IsError(written) != 0 { return .Err(ZstdErrFromCode(api, written)) }
+
+	.Ok(CopyBytesFromPtr(dstBuf, written as I64))
+}
+
+fun DecompressWithApi(api: ^Api, dctx: ?*DCtx, src: List[U8]) -> List[U8] ! ZstdError {
+	let expected = try FrameContentSizeWithApi(api, src)
+	DecompressWithApiCapacity(api, dctx, src, expected as I64)
+}
+
+// --- Library Info & Helpers ---
+
+/// Returns the runtime `libzstd` numeric version (`MAJOR*10000 + MINOR*100 + RELEASE`).
+pub fun VersionNumber() -> U32 ! ZstdError {
+	let api = try LoadZstdApi("")
+	.Ok(api.VersionNumber())
+}
+
+/// Returns the runtime `libzstd` version string (e.g. `"1.5.7"`).
+pub fun VersionString() -> String ! ZstdError {
+	let api = try LoadZstdApi("")
+	match api.VersionString() {
+		.Some(p) => .Ok(unsafe ffi.StringFromC(p))
+		.None => .Ok("")
+	}
+}
+
+/// Returns the maximum compression level supported by the loaded `libzstd` library.
+pub fun MaxCompressionLevel() -> I32 ! ZstdError {
+	let api = try LoadZstdApi("")
+	.Ok(api.MaxCLevel())
+}
+
+/// Returns the maximum compressed size in worst-case single-pass compression for `srcSize` bytes.
+pub fun CompressBound(srcSize: I64) -> I64 ! ZstdError {
+	if srcSize < 0 {
+		return .Err(ZstdError.New(ERR_INVALID_ARGUMENT, "srcSize cannot be negative"))
+	}
+	let api = try LoadZstdApi("")
+	let bound = api.CompressBound(srcSize as USize)
+	if api.IsError(bound) != 0 { return .Err(ZstdErrFromCode(api, bound)) }
+	.Ok(bound as I64)
+}
+
+/// Reads the decompressed content size stored in the header of a Zstandard frame.
+pub fun FrameContentSize(src: List[U8]) -> U64 ! ZstdError {
+	let api = try LoadZstdApi("")
+	FrameContentSizeWithApi(api, src)
+}
+
+// --- One-Shot Compression & Decompression ---
+
+/// Compresses `src` bytes using the default Zstandard compression level (`CLEVEL_DEFAULT = 3`).
+pub fun Compress(src: List[U8]) -> List[U8] ! ZstdError {
+	CompressLevel(src, CLEVEL_DEFAULT)
+}
+
+/// Compresses `src` bytes using an explicit Zstandard compression `level`.
+pub fun CompressLevel(src: List[U8], level: I32) -> List[U8] ! ZstdError {
+	let api = try LoadZstdApi("")
+	let noCtx: ?*CCtx = .None
+	CompressWithApi(api, noCtx, src, level)
+}
+
+/// Compresses a UTF-8 `String` using the default compression level (`CLEVEL_DEFAULT = 3`).
+pub fun CompressString(src: String) -> List[U8] ! ZstdError {
+	CompressLevel(StringToBytes(src), CLEVEL_DEFAULT)
+}
+
+/// Compresses a UTF-8 `String` using an explicit compression `level`.
+pub fun CompressStringLevel(src: String, level: I32) -> List[U8] ! ZstdError {
+	CompressLevel(StringToBytes(src), level)
+}
+
+/// Decompresses a single Zstandard frame whose header encodes the decompressed content size.
+pub fun Decompress(src: List[U8]) -> List[U8] ! ZstdError {
+	let api = try LoadZstdApi("")
+	let noCtx: ?*DCtx = .None
+	DecompressWithApi(api, noCtx, src)
+}
+
+/// Decompresses `src` into a buffer of at most `maxDstSize` bytes.
+/// Useful for frames whose content size is not recorded in the frame header.
+pub fun DecompressWithCapacity(src: List[U8], maxDstSize: I64) -> List[U8] ! ZstdError {
+	let api = try LoadZstdApi("")
+	let noCtx: ?*DCtx = .None
+	DecompressWithApiCapacity(api, noCtx, src, maxDstSize)
+}
+
+/// Decompresses a Zstandard frame and converts the resulting bytes to a `String`.
+pub fun DecompressToString(src: List[U8]) -> String ! ZstdError {
+	let bytes = try Decompress(src)
+	if bytes.Len() == 0 { return .Ok("") }
+	fixed (bytes) {
+		.Ok(unsafe ffi.StringFromBytes(unsafe bytes.AsPtr(), bytes.Len()))
+	}
+}
+
+// --- Reusable Compression Context (`ZSTD_CCtx`) ---
+
+struct CompressorState {
+	api: ^Api
+	ctx: ?*CCtx
+	level: I32
+}
+
+/// Reusable Zstandard compression context wrapping `ZSTD_CCtx`.
+///
+/// Always release with `defer { _ = c.Close() }` (or `c.Free()`) when finished.
+pub struct Compressor {
+	state: ^CompressorState
+}
+
+def Compressor {
+	/// Allocates a new `Compressor` using `CLEVEL_DEFAULT` (3).
+	pub fun New() -> Compressor ! ZstdError {
+		Compressor.NewWithLevel(CLEVEL_DEFAULT)
+	}
+
+	/// Allocates a new `Compressor` with a default compression `level`.
+
+	pub fun NewWithLevel(level: I32) -> Compressor ! ZstdError {
+		Compressor.NewWithLibrary(level, "")
+	}
+
+	/// Allocates a new `Compressor` loading `libzstd` from `libPath` (or default search if `""`).
+
+	pub fun NewWithLibrary(level: I32, libPath: String) -> Compressor ! ZstdError {
+		let api = try LoadZstdApi(libPath)
+		let ctx = api.CreateCCtx()
+		match ctx {
+			.Some(_) => .Ok(Compressor{ state: box CompressorState{ api: api; ctx: ctx; level: level } })
+			.None => .Err(ZstdError.New(ERR_ALLOCATION_FAILED, "ZSTD_createCCtx returned null"))
+		}
+	}
+
+	/// Returns the configured compression level for this `Compressor`.
+
+	pub fun Level(self) -> I32 {
+		self.state.level
+	}
+
+	/// Updates the default compression level used by `Compress`.
+
+	pub fun SetLevel(self, level: I32) {
+		self.state.level = level
+	}
+
+	/// Returns `true` if this `Compressor` has already been closed/freed.
+
+	pub fun IsClosed(self) -> Bool {
+		match self.state.ctx {
+			.Some(_) => false
+			.None => true
+		}
+	}
+
+	/// Compresses `src` using this context's configured compression level.
+
+	pub fun Compress(self, src: List[U8]) -> List[U8] ! ZstdError {
+		self.CompressLevel(src, self.state.level)
+	}
+
+	/// Compresses `src` using this context and an explicit compression `level`.
+
+	pub fun CompressLevel(self, src: List[U8], level: I32) -> List[U8] ! ZstdError {
+		match self.state.ctx {
+			.Some(_) => CompressWithApi(self.state.api, self.state.ctx, src, level)
+			.None => .Err(ZstdError.New(ERR_CONTEXT_CLOSED, "cannot compress with a closed Compressor"))
+		}
+	}
+
+	/// Compresses a UTF-8 `String` using this context's configured compression level.
+
+	pub fun CompressString(self, src: String) -> List[U8] ! ZstdError {
+		self.Compress(StringToBytes(src))
+	}
+
+	/// Releases the underlying `ZSTD_CCtx`. Safe to call multiple times.
+
+	pub fun Close(self) -> Unit ! ZstdError {
+		match self.state.ctx {
+			.Some(_) => {
+				let rc = self.state.api.FreeCCtx(self.state.ctx)
+				self.state.ctx = .None
+				if self.state.api.IsError(rc) != 0 {
+					return .Err(ZstdErrFromCode(self.state.api, rc))
+				}
+				.Ok(.())
+			}
+			.None => .Ok(.())
+		}
+	}
+
+	/// Alias for `Close()`. Releases the underlying `ZSTD_CCtx`.
+
+	pub fun Free(self) -> Unit ! ZstdError {
+		self.Close()
+	}
+}
+
+// --- Reusable Decompression Context (`ZSTD_DCtx`) ---
+
+struct DecompressorState {
+	api: ^Api
+	ctx: ?*DCtx
+}
+
+/// Reusable Zstandard decompression context wrapping `ZSTD_DCtx`.
+///
+/// Always release with `defer { _ = d.Close() }` (or `d.Free()`) when finished.
+pub struct Decompressor {
+	state: ^DecompressorState
+}
+
+def Decompressor {
+	/// Allocates a new `Decompressor` using the default `libzstd` library.
+	pub fun New() -> Decompressor ! ZstdError {
+		Decompressor.NewWithLibrary("")
+	}
+
+	/// Allocates a new `Decompressor` loading `libzstd` from `libPath` (or default search if `""`).
+
+	pub fun NewWithLibrary(libPath: String) -> Decompressor ! ZstdError {
+		let api = try LoadZstdApi(libPath)
+		let ctx = api.CreateDCtx()
+		match ctx {
+			.Some(_) => .Ok(Decompressor{ state: box DecompressorState{ api: api; ctx: ctx } })
+			.None => .Err(ZstdError.New(ERR_ALLOCATION_FAILED, "ZSTD_createDCtx returned null"))
+		}
+	}
+
+	/// Returns `true` if this `Decompressor` has already been closed/freed.
+
+	pub fun IsClosed(self) -> Bool {
+		match self.state.ctx {
+			.Some(_) => false
+			.None => true
+		}
+	}
+
+	/// Decompresses a single Zstandard frame using this reusable context.
+
+	pub fun Decompress(self, src: List[U8]) -> List[U8] ! ZstdError {
+		match self.state.ctx {
+			.Some(_) => DecompressWithApi(self.state.api, self.state.ctx, src)
+			.None => .Err(ZstdError.New(ERR_CONTEXT_CLOSED, "cannot decompress with a closed Decompressor"))
+		}
+	}
+
+	/// Decompresses `src` into a buffer of at most `maxDstSize` bytes using this reusable context.
+
+	pub fun DecompressWithCapacity(self, src: List[U8], maxDstSize: I64) -> List[U8] ! ZstdError {
+		match self.state.ctx {
+			.Some(_) => DecompressWithApiCapacity(self.state.api, self.state.ctx, src, maxDstSize)
+			.None => .Err(ZstdError.New(ERR_CONTEXT_CLOSED, "cannot decompress with a closed Decompressor"))
+		}
+	}
+
+	/// Decompresses a Zstandard frame to a `String` using this reusable context.
+
+	pub fun DecompressToString(self, src: List[U8]) -> String ! ZstdError {
+		let bytes = try self.Decompress(src)
+		if bytes.Len() == 0 { return .Ok("") }
+		fixed (bytes) {
+			.Ok(unsafe ffi.StringFromBytes(unsafe bytes.AsPtr(), bytes.Len()))
+		}
+	}
+
+	/// Releases the underlying `ZSTD_DCtx`. Safe to call multiple times.
+
+	pub fun Close(self) -> Unit ! ZstdError {
+		match self.state.ctx {
+			.Some(_) => {
+				let rc = self.state.api.FreeDCtx(self.state.ctx)
+				self.state.ctx = .None
+				if self.state.api.IsError(rc) != 0 {
+					return .Err(ZstdErrFromCode(self.state.api, rc))
+				}
+				.Ok(.())
+			}
+			.None => .Ok(.())
+		}
+	}
+
+	/// Alias for `Close()`. Releases the underlying `ZSTD_DCtx`.
+
+	pub fun Free(self) -> Unit ! ZstdError {
+		self.Close()
+	}
+}

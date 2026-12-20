@@ -1,0 +1,9 @@
+[package]
+name = "zstd"
+version = "0.1.0"
+entry = "src"
+description = "Zstandard (libzstd) FFI bindings and idiomatic compression/decompression wrapper for Lin via dynamic loading."
+description_zh = "基于动态加载的 Lin 语言 Zstandard (libzstd) 绑定与惯用压缩/解压封装库。"
+license = "Apache-2.0"
+
+[dependencies]

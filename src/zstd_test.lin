@@ -1,0 +1,347 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+// --- Offline Unit Tests (always run, no external libzstd required) ---
+
+@Test
+fun TestConstantsAndErrorHandling(t: ^testing.Test) {
+	t.Equal(CLEVEL_DEFAULT, 3)
+	t.Equal(BLOCKSIZELOG_MAX, 17)
+	t.Equal(BLOCKSIZE_MAX, 131072)
+	t.Equal(MAGICNUMBER, 0xFD2FB528)
+	t.Equal(MAGIC_DICTIONARY, 0xEC30A437)
+	t.Equal(MAGIC_SKIPPABLE_START, 0x184D2A50)
+	t.Equal(MAGIC_SKIPPABLE_MASK, 0xFFFFFFF0)
+	t.Equal(CONTENTSIZE_UNKNOWN, 0xFFFFFFFFFFFFFFFF as U64)
+	t.Equal(CONTENTSIZE_ERROR, 0xFFFFFFFFFFFFFFFE as U64)
+
+	t.Equal(ErrorCodeName(ERR_LIBRARY_NOT_FOUND), "ERR_LIBRARY_NOT_FOUND")
+	t.Equal(ErrorCodeName(ERR_SYMBOL_NOT_FOUND), "ERR_SYMBOL_NOT_FOUND")
+	t.Equal(ErrorCodeName(ERR_CONTEXT_CLOSED), "ERR_CONTEXT_CLOSED")
+	t.Equal(ErrorCodeName(ERR_CONTENT_SIZE_UNKNOWN), "ERR_CONTENT_SIZE_UNKNOWN")
+	t.Equal(ErrorCodeName(ERR_CONTENT_SIZE_ERROR), "ERR_CONTENT_SIZE_ERROR")
+	t.Equal(ErrorCodeName(ERR_ALLOCATION_FAILED), "ERR_ALLOCATION_FAILED")
+	t.Equal(ErrorCodeName(ERR_ZSTD_FAILURE), "ERR_ZSTD_FAILURE")
+	t.Equal(ErrorCodeName(ERR_INVALID_ARGUMENT), "ERR_INVALID_ARGUMENT")
+
+	let missing = ZstdError.FromLoadError(LoadError.New(ERR_LIBRARY_NOT_FOUND, "missing libzstd"))
+	t.Assert(missing.IsLibraryMissing())
+	t.Assert(!missing.IsContextClosed())
+	t.Assert(!missing.IsContentSizeUnknown())
+	t.Assert(missing.ToString().Contains("ERR_LIBRARY_NOT_FOUND"))
+	t.Assert(missing.ToString().Contains("missing libzstd"))
+
+	let closed = ZstdError.New(ERR_CONTEXT_CLOSED, "context already closed")
+	t.Assert(closed.IsContextClosed())
+	t.Assert(!closed.IsLibraryMissing())
+
+	let unknown = ZstdError.New(ERR_CONTENT_SIZE_UNKNOWN, "unknown frame size")
+	t.Assert(unknown.IsContentSizeUnknown())
+
+	let native = ZstdError.FromZstdCode(42, "Corrupted block detected")
+	t.Equal(native.code, ERR_ZSTD_FAILURE)
+	t.Equal(native.rawCode, 42 as USize)
+	t.Assert(native.ToString().Contains("Corrupted block detected"))
+
+	// Negative srcSize fails before touching native library.
+	match CompressBound(-1) {
+		.Ok(_) => t.Fail("expected error for negative srcSize")
+		.Err(e) => t.Equal(e.code, ERR_INVALID_ARGUMENT)
+	}
+}
+
+@Test
+fun TestLibraryPathResolution(t: ^testing.Test) {
+	let win = ResolveLibraryCandidates("C:\\custom\\zstd.dll", "libzstd.dll", "windows")
+	t.Assert(win.Len() >= 3)
+	t.Equal(win[0], "C:\\custom\\zstd.dll")
+	t.Equal(win[1], "libzstd.dll")
+	t.Equal(win[2], "zstd.dll")
+
+	let mac = ResolveLibraryCandidates("", "/custom/libzstd.dylib", "macos")
+	t.Assert(mac.Len() >= 2)
+	t.Equal(mac[0], "/custom/libzstd.dylib")
+
+	let linux = ResolveLibraryCandidates("", "", "linux")
+	t.Assert(linux.Len() >= 2)
+	t.Equal(linux[0], "libzstd.so.1")
+	t.Equal(linux[1], "libzstd.so")
+}
+
+@Test
+fun TestAvailabilityAndLoadError(t: ^testing.Test) {
+	// IsAvailable() must never panic regardless of whether libzstd is installed.
+	let avail = IsAvailable()
+	if avail {
+		t.Assert(LoadedLibraryPath().Len() > 0)
+	}
+
+	// CandidateLibraryPaths always prioritizes an explicit override path first.
+	let cands = CandidateLibraryPaths("__custom_libzstd_path__")
+	t.Assert(cands.Len() >= 2)
+	t.Equal(cands[0], "__custom_libzstd_path__")
+
+	// LoadError preserves code and message.
+	let loadErr = LoadError.New(ERR_SYMBOL_NOT_FOUND, "missing symbol: ZSTD_foo")
+	t.Equal(loadErr.code, ERR_SYMBOL_NOT_FOUND)
+	t.Equal(loadErr.ToString(), "missing symbol: ZSTD_foo")
+}
+
+// --- End-to-End libzstd Tests (auto-run when libzstd shared library is available) ---
+
+fun AssertBytesEqual(t: ^testing.Test, got: List[U8], want: List[U8]) {
+	t.Equal(got.Len(), want.Len())
+	var i: I64 = 0
+	for i < got.Len() && i < want.Len() {
+		if got[i] != want[i] {
+			t.Fail("byte mismatch at index " + I64ToString(i))
+			return
+		}
+		i += 1
+	}
+}
+
+@Test
+fun TestVersionAndBounds(t: ^testing.Test) {
+	if !IsAvailable() { return }
+
+	match VersionNumber() {
+		.Ok(num) => t.Assert(num >= 10300)
+		.Err(e) => t.Fail("VersionNumber failed: " + e.ToString())
+	}
+	match VersionString() {
+		.Ok(ver) => t.Assert(ver.Len() > 0)
+		.Err(e) => t.Fail("VersionString failed: " + e.ToString())
+	}
+	match MaxCompressionLevel() {
+		.Ok(maxLvl) => t.Assert(maxLvl >= 19)
+		.Err(e) => t.Fail("MaxCompressionLevel failed: " + e.ToString())
+	}
+	match CompressBound(0) {
+		.Ok(b) => t.Assert(b > 0)
+		.Err(e) => t.Fail("CompressBound(0) failed: " + e.ToString())
+	}
+	match CompressBound(1024) {
+		.Ok(b) => t.Assert(b >= 1024)
+		.Err(e) => t.Fail("CompressBound(1024) failed: " + e.ToString())
+	}
+}
+
+@Test
+fun TestOneShotRoundtripAndEmptyAndLargeData(t: ^testing.Test) {
+	if !IsAvailable() { return }
+
+	// 1. Empty byte slice roundtrip
+	let empty: List[U8] = []
+	let emptyCompressed = match Compress(empty) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("Compress(empty) failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(emptyCompressed.Len() > 0)
+	match FrameContentSize(emptyCompressed) {
+		.Ok(sz) => t.Equal(sz, 0 as U64)
+		.Err(e) => t.Fail("FrameContentSize(empty) failed: " + e.ToString())
+	}
+	match Decompress(emptyCompressed) {
+		.Ok(dec) => t.Equal(dec.Len(), 0)
+		.Err(e) => t.Fail("Decompress(empty) failed: " + e.ToString())
+	}
+
+	// 2. Empty string roundtrip
+	match CompressString("") {
+		.Ok(c) => match DecompressToString(c) {
+			.Ok(s) => t.Equal(s, "")
+			.Err(e) => t.Fail("DecompressToString(empty) failed: " + e.ToString())
+		}
+		.Err(e) => t.Fail("CompressString(empty) failed: " + e.ToString())
+	}
+
+	// 3. UTF-8 string roundtrip
+	let greeting = "Hello Zstandard from Lin! 你好，压缩测试 1234567890"
+	let greetingCompressed = match CompressStringLevel(greeting, 6) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("CompressStringLevel failed: " + e.ToString())
+			return
+		}
+	}
+	match DecompressToString(greetingCompressed) {
+		.Ok(s) => t.Equal(s, greeting)
+		.Err(e) => t.Fail("DecompressToString failed: " + e.ToString())
+	}
+
+	// 4. Binary payload with embedded NUL bytes
+	let bin: List[U8] = [0x00, 0xFF, 0x01, 0x00, 0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x42]
+	let binCompressed = match Compress(bin) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("Compress(bin) failed: " + e.ToString())
+			return
+		}
+	}
+	match Decompress(binCompressed) {
+		.Ok(dec) => AssertBytesEqual(t, dec, bin)
+		.Err(e) => t.Fail("Decompress(bin) failed: " + e.ToString())
+	}
+
+	// 5. Large highly-compressible payload (64 KiB)
+	let large: List[U8] = []
+	var i: I64 = 0
+	for i < 65536 {
+		large.Push((i % 64 + 32) as U8)
+		i += 1
+	}
+	let largeCompressed = match CompressLevel(large, 3) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("CompressLevel(large) failed: " + e.ToString())
+			return
+		}
+	}
+	// Repeating 64-byte pattern should compress to well under 1 KiB.
+	t.Assert(largeCompressed.Len() < 1024)
+	match FrameContentSize(largeCompressed) {
+		.Ok(sz) => t.Equal(sz, 65536 as U64)
+		.Err(e) => t.Fail("FrameContentSize(large) failed: " + e.ToString())
+	}
+	match Decompress(largeCompressed) {
+		.Ok(dec) => AssertBytesEqual(t, dec, large)
+		.Err(e) => t.Fail("Decompress(large) failed: " + e.ToString())
+	}
+	match DecompressWithCapacity(largeCompressed, 65536) {
+		.Ok(dec) => AssertBytesEqual(t, dec, large)
+		.Err(e) => t.Fail("DecompressWithCapacity(large) failed: " + e.ToString())
+	}
+}
+
+@Test
+fun TestReusableCompressorAndDecompressor(t: ^testing.Test) {
+	if !IsAvailable() { return }
+
+	let comp = match Compressor.NewWithLevel(1) {
+
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("Compressor.NewWithLevel failed: " + e.ToString())
+			return
+		}
+	}
+
+	let decomp = match Decompressor.New() {
+
+		.Ok(d) => d
+		.Err(e) => {
+			_ = comp.Close()
+			t.Fail("Decompressor.New failed: " + e.ToString())
+			return
+		}
+	}
+
+	t.Equal(comp.Level(), 1)
+	t.Assert(!comp.IsClosed())
+	t.Assert(!decomp.IsClosed())
+
+	// Reuse the same contexts across multiple payloads and levels.
+	let inputs: List[String] = ["", "short", "The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog.", "Lin + libzstd reusable CCtx/DCtx roundtrip test!"]
+	var i: I64 = 0
+	for i < inputs.Len() {
+		comp.SetLevel(i as I32 + 1)
+		let c = match comp.CompressString(inputs[i]) {
+			.Ok(b) => b
+			.Err(e) => {
+				_ = comp.Close()
+				_ = decomp.Close()
+				t.Fail("comp.CompressString failed: " + e.ToString())
+				return
+			}
+		}
+		match decomp.DecompressToString(c) {
+			.Ok(s) => t.Equal(s, inputs[i])
+			.Err(e) => {
+				_ = comp.Close()
+				_ = decomp.Close()
+				t.Fail("decomp.DecompressToString failed: " + e.ToString())
+				return
+			}
+		}
+		i += 1
+	}
+
+	// Close/Free must be idempotent and reject subsequent operations.
+	match comp.Close() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("comp.Close failed: " + e.ToString())
+	}
+	t.Assert(comp.IsClosed())
+	match comp.Free() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("comp.Free (idempotent) failed: " + e.ToString())
+	}
+	match comp.CompressString("after close") {
+		.Ok(_) => t.Fail("expected ERR_CONTEXT_CLOSED on closed Compressor")
+		.Err(e) => t.Assert(e.IsContextClosed())
+	}
+
+	match decomp.Free() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("decomp.Free failed: " + e.ToString())
+	}
+	t.Assert(decomp.IsClosed())
+	match decomp.Close() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("decomp.Close (idempotent) failed: " + e.ToString())
+	}
+	match decomp.Decompress([0x28, 0xB5, 0x2F, 0xFD]) {
+		.Ok(_) => t.Fail("expected ERR_CONTEXT_CLOSED on closed Decompressor")
+		.Err(e) => t.Assert(e.IsContextClosed())
+	}
+}
+
+@Test
+fun TestInvalidCompressedDataErrors(t: ^testing.Test) {
+	if !IsAvailable() { return }
+
+	// Empty input
+	let empty: List[U8] = []
+	match Decompress(empty) {
+		.Ok(_) => t.Fail("expected error decompressing empty bytes")
+		.Err(e) => t.Equal(e.code, ERR_CONTENT_SIZE_ERROR)
+	}
+
+	// Garbage bytes (invalid magic number)
+	let garbage: List[U8] = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]
+	match Decompress(garbage) {
+		.Ok(_) => t.Fail("expected error decompressing garbage")
+		.Err(e) => t.Equal(e.code, ERR_CONTENT_SIZE_ERROR)
+	}
+	match DecompressWithCapacity(garbage, 64) {
+		.Ok(_) => t.Fail("expected libzstd error for garbage in DecompressWithCapacity")
+		.Err(e) => {
+			t.Equal(e.code, ERR_ZSTD_FAILURE)
+			t.Assert(e.message.Len() > 0)
+		}
+	}
+
+	// Truncated valid frame
+	let valid = match CompressString("this frame will be truncated in the middle for error testing") {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("CompressString failed: " + e.ToString())
+			return
+		}
+	}
+	let truncated: List[U8] = []
+	var i: I64 = 0
+	for i < valid.Len() - 3 && i < 12 {
+		truncated.Push(valid[i])
+		i += 1
+	}
+	match Decompress(truncated) {
+		.Ok(_) => t.Fail("expected error decompressing truncated frame")
+		.Err(e) => t.Assert(e.message.Len() > 0)
+	}
+}
