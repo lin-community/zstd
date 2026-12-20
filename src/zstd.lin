@@ -1,5 +1,6 @@
 //! Idiomatic high-level Lin wrappers for `libzstd` built on the `bindgen`-generated `src/raw.lin`.
 
+import core.mem
 import std.ffi
 
 // --- Internal Helpers ---
@@ -19,31 +20,58 @@ fun ZstdErrFromCode(api: ^Api, rawCode: USize) -> ZstdError {
 	ZstdError.FromZstdCode(rawCode, msg)
 }
 
+@ReprC
+struct RawListU8 {
+	data: ?*ffi.CVoid
+	len: I64
+	cap: I64
+	elemSize: USize
+	elemKind: ffi.CInt
+	elemDesc: ?*ffi.CVoid
+}
+
+@Extern("lin_list_new_traced")
+fun rawListNewU8(elemSize: USize, cap: I64, kind: ffi.CInt, desc: ?*ffi.CVoid) -> List[U8]
+
+/// Copies `count` raw bytes from `ptr` into a freshly allocated `List[U8]` using bulk `mem.Copy`
+/// (preallocated via the runtime List constructor instead of per-byte `Push`).
 fun CopyBytesFromPtr(ptr: *ffi.CVoid, count: I64) -> List[U8] {
-	let out: List[U8] = []
-	if count <= 0 { return out }
-	let bytes = ptr as *U8
-	var i: I64 = 0
-	for i < count {
-		out.Push(unsafe bytes[i])
-		i += 1
+	if count <= 0 {
+		let empty: List[U8] = []
+		return empty
+	}
+	let out = unsafe { rawListNewU8(1 as USize, count, 0 as ffi.CInt, .None) }
+	unsafe {
+		let addr = *(&out as *USize)
+		let rp = addr as *RawListU8
+		match (*rp).data {
+			.Some(dp) => {
+				mem.Copy(dp as *U8, ptr as *U8, count)
+				(*rp).len = count
+			}
+			.None => {}
+		}
 	}
 	out
 }
 
 fun StringToBytes(s: String) -> List[U8] {
-	let out: List[U8] = []
 	let n = s.Len()
-	if n <= 0 { return out }
-	fixed (s) {
-		let ptr = unsafe s.AsPtr()
-		var i: I64 = 0
-		for i < n {
-			out.Push(unsafe ptr[i])
-			i += 1
-		}
+	if n <= 0 {
+		let empty: List[U8] = []
+		return empty
 	}
-	out
+	fixed (s) {
+		CopyBytesFromPtr((unsafe s.AsPtr()) as *ffi.CVoid, n)
+	}
+}
+
+/// Converts a frame content size (U64) into an I64 capacity, rejecting values above I64_MAX.
+fun ContentSizeToCapacity(size: U64) -> I64 ! ZstdError {
+	if size > 0x7FFFFFFFFFFFFFFF as U64 {
+		return .Err(ZstdError.New(ERR_INVALID_ARGUMENT, "zstd frame content size exceeds I64 capacity"))
+	}
+	.Ok(size as I64)
 }
 
 fun CompressWithApi(api: ^Api, cctx: ?*CCtx, src: List[U8], level: I32) -> List[U8] ! ZstdError {
@@ -56,6 +84,9 @@ fun CompressWithApi(api: ^Api, cctx: ?*CCtx, src: List[U8], level: I32) -> List[
 	}
 
 	let dstBuf = unsafe ffi.AllocBytes(dstCap)
+	if dstBuf as USize == 0 as USize {
+		return .Err(ZstdError.New(ERR_ALLOCATION_FAILED, "failed to allocate compression buffer"))
+	}
 	defer {
 		unsafe ffi.Free(dstBuf)
 	}
@@ -125,6 +156,9 @@ fun DecompressWithApiCapacity(api: ^Api, dctx: ?*DCtx, src: List[U8], dstCap: I6
 	}
 
 	let dstBuf = unsafe ffi.AllocBytes(allocCap)
+	if dstBuf as USize == 0 as USize {
+		return .Err(ZstdError.New(ERR_ALLOCATION_FAILED, "failed to allocate decompression buffer"))
+	}
 	defer {
 		unsafe ffi.Free(dstBuf)
 	}
@@ -150,7 +184,8 @@ fun DecompressWithApiCapacity(api: ^Api, dctx: ?*DCtx, src: List[U8], dstCap: I6
 
 fun DecompressWithApi(api: ^Api, dctx: ?*DCtx, src: List[U8]) -> List[U8] ! ZstdError {
 	let expected = try FrameContentSizeWithApi(api, src)
-	DecompressWithApiCapacity(api, dctx, src, expected as I64)
+	let capacity = try ContentSizeToCapacity(expected)
+	DecompressWithApiCapacity(api, dctx, src, capacity)
 }
 
 // --- Library Info & Helpers ---
