@@ -223,7 +223,6 @@ fun TestReusableCompressorAndDecompressor(t: ^testing.Test) {
 	if !IsAvailable() { return }
 
 	let comp = match Compressor.NewWithLevel(1) {
-
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("Compressor.NewWithLevel failed: " + e.ToString())
@@ -232,7 +231,6 @@ fun TestReusableCompressorAndDecompressor(t: ^testing.Test) {
 	}
 
 	let decomp = match Decompressor.New() {
-
 		.Ok(d) => d
 		.Err(e) => {
 			_ = comp.Close()

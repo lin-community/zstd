@@ -1,6 +1,8 @@
 //! Idiomatic high-level Lin wrappers for `libzstd` built on the `bindgen`-generated `src/raw.lin`.
 
-import std.ffi
+import core.ffi
+import std.alloc
+import std.ffi as sffi
 
 // --- Internal Helpers ---
 
@@ -13,7 +15,7 @@ fun LoadZstdApi(libPath: String) -> ^Api ! ZstdError {
 
 fun ZstdErrFromCode(api: ^Api, rawCode: USize) -> ZstdError {
 	let msg = match api.GetErrorName(rawCode) {
-		.Some(p) => unsafe ffi.StringFromC(p)
+		.Some(p) => unsafe sffi.StringFromC(p)
 		.None => "unknown libzstd error"
 	}
 	ZstdError.FromZstdCode(rawCode, msg)
@@ -55,9 +57,9 @@ fun CompressWithApi(api: ^Api, cctx: ?*CCtx, src: List[U8], level: I32) -> List[
 		dstCap = 1
 	}
 
-	let dstBuf = unsafe ffi.AllocBytes(dstCap)
+	let dstBuf = (unsafe alloc.Alloc[U8](dstCap)) as *ffi.CVoid
 	defer {
-		unsafe ffi.Free(dstBuf)
+		unsafe alloc.Free(dstBuf)
 	}
 	let dstOpt: ?*ffi.CVoid = .Some(dstBuf)
 
@@ -124,9 +126,9 @@ fun DecompressWithApiCapacity(api: ^Api, dctx: ?*DCtx, src: List[U8], dstCap: I6
 		allocCap = 1
 	}
 
-	let dstBuf = unsafe ffi.AllocBytes(allocCap)
+	let dstBuf = (unsafe alloc.Alloc[U8](allocCap)) as *ffi.CVoid
 	defer {
-		unsafe ffi.Free(dstBuf)
+		unsafe alloc.Free(dstBuf)
 	}
 	let dstOpt: ?*ffi.CVoid = .Some(dstBuf)
 
@@ -165,7 +167,7 @@ pub fun VersionNumber() -> U32 ! ZstdError {
 pub fun VersionString() -> String ! ZstdError {
 	let api = try LoadZstdApi("")
 	match api.VersionString() {
-		.Some(p) => .Ok(unsafe ffi.StringFromC(p))
+		.Some(p) => .Ok(unsafe sffi.StringFromC(p))
 		.None => .Ok("")
 	}
 }
@@ -237,7 +239,7 @@ pub fun DecompressToString(src: List[U8]) -> String ! ZstdError {
 	let bytes = try Decompress(src)
 	if bytes.Len() == 0 { return .Ok("") }
 	fixed (bytes) {
-		.Ok(unsafe ffi.StringFromBytes(unsafe bytes.AsPtr(), bytes.Len()))
+		.Ok(unsafe sffi.StringFromBytes(unsafe bytes.AsPtr(), bytes.Len()))
 	}
 }
 
@@ -408,7 +410,7 @@ def Decompressor {
 		let bytes = try self.Decompress(src)
 		if bytes.Len() == 0 { return .Ok("") }
 		fixed (bytes) {
-			.Ok(unsafe ffi.StringFromBytes(unsafe bytes.AsPtr(), bytes.Len()))
+			.Ok(unsafe sffi.StringFromBytes(unsafe bytes.AsPtr(), bytes.Len()))
 		}
 	}
 
