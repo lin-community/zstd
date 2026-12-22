@@ -24,6 +24,8 @@ fun TestConstantsAndErrorHandling(t: ^testing.Test) {
 	t.Equal(ErrorCodeName(ERR_ALLOCATION_FAILED), "ERR_ALLOCATION_FAILED")
 	t.Equal(ErrorCodeName(ERR_ZSTD_FAILURE), "ERR_ZSTD_FAILURE")
 	t.Equal(ErrorCodeName(ERR_INVALID_ARGUMENT), "ERR_INVALID_ARGUMENT")
+	t.Equal(ErrorCodeName(ERR_DECOMPRESS_LIMIT), "ERR_DECOMPRESS_LIMIT")
+	t.Equal(DEFAULT_MAX_DECOMPRESS_BYTES, 268435456)
 
 	let missing = ZstdError.FromLoadError(LoadError.New(ERR_LIBRARY_NOT_FOUND, "missing libzstd"))
 	t.Assert(missing.IsLibraryMissing())
@@ -38,6 +40,10 @@ fun TestConstantsAndErrorHandling(t: ^testing.Test) {
 
 	let unknown = ZstdError.New(ERR_CONTENT_SIZE_UNKNOWN, "unknown frame size")
 	t.Assert(unknown.IsContentSizeUnknown())
+
+	let limited = ZstdError.New(ERR_DECOMPRESS_LIMIT, "output limit exceeded")
+	t.Assert(limited.IsDecompressLimit())
+	t.Assert(!limited.IsContextClosed())
 
 	let native = ZstdError.FromZstdCode(42, "Corrupted block detected")
 	t.Equal(native.code, ERR_ZSTD_FAILURE)
@@ -649,4 +655,225 @@ fun TestConcurrentLoaderOperationsRaceSafe(t: ^testing.Test) {
 	}
 	t.Equal(LoadedLibraryPath(), expectedPath)
 	t.Equal(IsAvailable(), wasAvailable)
+}
+
+// --- RW-1 Adversarial Budget / Limit / Regression Tests ---
+
+/// Frame header with 8-byte `Frame_Content_Size = 4 GiB` (magic + FCS_flag=3 | singleSegment).
+fun ForgedFrameHeader4GiB() -> List[U8] {
+	let header: List[U8] = [0x28, 0xB5, 0x2F, 0xFD, 0xE0, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00]
+	header
+}
+
+/// Frame header with 4-byte `Frame_Content_Size = 0xFFFFFFFF` (~4 GiB).
+fun ForgedFrameHeader4GiB32Bit() -> List[U8] {
+	let header: List[U8] = [0x28, 0xB5, 0x2F, 0xFD, 0xA0, 0xFF, 0xFF, 0xFF, 0xFF]
+	header
+}
+
+@Test
+fun TestAdversarialForgedFrameContentSizeRejected(t: ^testing.Test) {
+	let forged8 = ForgedFrameHeader4GiB()
+	match DecompressWithLimit(forged8, 1024) {
+		.Ok(_) => t.Fail("expected 8-byte forged 4 GiB content size to be rejected")
+		.Err(e) => {
+			t.Equal(e.code, ERR_DECOMPRESS_LIMIT)
+			t.Assert(e.IsDecompressLimit())
+			t.Assert(e.message.Contains("limit"))
+		}
+	}
+	match Decompress(forged8) {
+		.Ok(_) => t.Fail("expected default Decompress budget to reject forged 4 GiB frame")
+		.Err(e) => t.Equal(e.code, ERR_DECOMPRESS_LIMIT)
+	}
+	let forged4 = ForgedFrameHeader4GiB32Bit()
+	match DecompressWithLimit(forged4, 1024) {
+		.Ok(_) => t.Fail("expected 4-byte forged ~4 GiB content size to be rejected")
+		.Err(e) => t.Equal(e.code, ERR_DECOMPRESS_LIMIT)
+	}
+	match Decompress(forged4) {
+		.Ok(_) => t.Fail("expected default Decompress budget to reject forged 32-bit frame")
+		.Err(e) => t.Equal(e.code, ERR_DECOMPRESS_LIMIT)
+	}
+	// Truncated/invalid headers are still structured content-size errors.
+	let short: List[U8] = [0x28, 0xB5]
+	match Decompress(short) {
+		.Ok(_) => t.Fail("expected truncated header rejection")
+		.Err(e) => t.Equal(e.code, ERR_CONTENT_SIZE_ERROR)
+	}
+}
+
+@Test
+fun TestAdversarialStreamingBombAbortsEarly(t: ^testing.Test) {
+	// Unknown-size header (FCS flag 0, not single-segment, 1-byte window descriptor).
+	let unknownHeader: List[U8] = [0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00, 0x01, 0x00]
+	if !IsAvailable() {
+		// Offline: budget validation must still reject non-positive limits before loading C.
+		match DecompressWithLimit(unknownHeader, 0) {
+			.Ok(_) => t.Fail("expected maxBytes=0 rejection")
+			.Err(e) => t.Equal(e.code, ERR_INVALID_ARGUMENT)
+		}
+		return
+	}
+	let bombLen: I64 = 262144
+	let bomb: List[U8] = List[U8].WithCapacity(bombLen)
+	var i: I64 = 0
+	for i < bombLen {
+		bomb.Push(0 as U8)
+		i += 1
+	}
+	let unknownFrame = match CompressUnknownContentSize(bomb, 3) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("CompressUnknownContentSize failed: " + e.ToString())
+			return
+		}
+	}
+	// Confirm the frame genuinely omits Frame_Content_Size.
+	match FrameContentSize(unknownFrame) {
+		.Ok(_) => t.Fail("expected unknown Frame_Content_Size")
+		.Err(e) => t.Equal(e.code, ERR_CONTENT_SIZE_UNKNOWN)
+	}
+	// Streaming bomb must abort at the small limit without materializing the full output.
+	match DecompressWithLimit(unknownFrame, 1024) {
+		.Ok(_) => t.Fail("expected streaming bomb to abort at 1024-byte limit")
+		.Err(e) => {
+			t.Equal(e.code, ERR_DECOMPRESS_LIMIT)
+			t.Assert(e.IsDecompressLimit())
+		}
+	}
+	match DecompressWithLimit(unknownFrame, 65536) {
+		.Ok(_) => t.Fail("expected streaming bomb to abort at 64 KiB limit")
+		.Err(e) => t.Equal(e.code, ERR_DECOMPRESS_LIMIT)
+	}
+	// The same frame decodes cleanly within a sufficient budget.
+	match DecompressWithLimit(unknownFrame, bombLen) {
+		.Ok(dec) => {
+			t.Equal(dec.Len(), bombLen)
+			if dec.Len() > 0 {
+				t.Equal(dec[0], 0 as U8)
+				t.Equal(dec[dec.Len() - 1], 0 as U8)
+			}
+		}
+		.Err(e) => t.Fail("DecompressWithLimit(unknown, full) failed: " + e.ToString())
+	}
+	match Decompress(unknownFrame) {
+		.Ok(dec) => t.Equal(dec.Len(), bombLen)
+		.Err(e) => t.Fail("Decompress(unknown) failed: " + e.ToString())
+	}
+	// Reusable Decompressor applies the same streaming budget and limit.
+	let decomp = match Decompressor.New() {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("Decompressor.New failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		_ = decomp.Close()
+	}
+	match decomp.DecompressWithLimit(unknownFrame, 2048) {
+		.Ok(_) => t.Fail("expected reusable Decompressor streaming bomb abort")
+		.Err(e) => t.Equal(e.code, ERR_DECOMPRESS_LIMIT)
+	}
+	match decomp.Decompress(unknownFrame) {
+		.Ok(dec) => t.Equal(dec.Len(), bombLen)
+		.Err(e) => t.Fail("reusable Decompressor.Decompress(unknown) failed: " + e.ToString())
+	}
+}
+
+@Test
+fun TestAdversarialMaxBytesNonPositiveRejected(t: ^testing.Test) {
+	let sample: List[U8] = [0x28, 0xB5, 0x2F, 0xFD]
+	match DecompressWithLimit(sample, 0) {
+		.Ok(_) => t.Fail("expected maxBytes=0 rejection")
+		.Err(e) => t.Equal(e.code, ERR_INVALID_ARGUMENT)
+	}
+	match DecompressWithLimit(sample, -1) {
+		.Ok(_) => t.Fail("expected maxBytes=-1 rejection")
+		.Err(e) => t.Equal(e.code, ERR_INVALID_ARGUMENT)
+	}
+	match DecompressWithLimit(sample, -9223372036854775807) {
+		.Ok(_) => t.Fail("expected maxBytes=min rejection")
+		.Err(e) => t.Equal(e.code, ERR_INVALID_ARGUMENT)
+	}
+	match DecompressWithCapacity(sample, 0) {
+		.Ok(_) => t.Fail("expected capacity=0 rejection")
+		.Err(e) => t.Equal(e.code, ERR_INVALID_ARGUMENT)
+	}
+	match DecompressWithCapacity(sample, -64) {
+		.Ok(_) => t.Fail("expected capacity=-64 rejection")
+		.Err(e) => t.Equal(e.code, ERR_INVALID_ARGUMENT)
+	}
+	let empty: List[U8] = []
+	match DecompressWithLimit(empty, 0) {
+		.Ok(_) => t.Fail("expected maxBytes=0 rejection on empty input")
+		.Err(e) => t.Equal(e.code, ERR_INVALID_ARGUMENT)
+	}
+}
+
+@Test
+fun TestAdversarialZeroByteInputNoCrash(t: ^testing.Test) {
+	let empty: List[U8] = []
+	match Decompress(empty) {
+		.Ok(_) => t.Fail("expected error decompressing 0-byte input")
+		.Err(e) => t.Equal(e.code, ERR_CONTENT_SIZE_ERROR)
+	}
+	match DecompressWithLimit(empty, 1024) {
+		.Ok(_) => t.Fail("expected error decompressing 0-byte input with limit")
+		.Err(e) => t.Equal(e.code, ERR_CONTENT_SIZE_ERROR)
+	}
+	match DecompressWithCapacity(empty, 64) {
+		.Ok(_) => t.Fail("expected error decompressing 0-byte input with capacity")
+		.Err(e) => t.Equal(e.code, ERR_CONTENT_SIZE_ERROR)
+	}
+	match DecompressToString(empty) {
+		.Ok(_) => t.Fail("expected error decompressing 0-byte input to string")
+		.Err(e) => t.Equal(e.code, ERR_CONTENT_SIZE_ERROR)
+	}
+	if IsAvailable() {
+		// 0-byte legal frame decodes to an empty List/U8/String without crashing.
+		let frame = match Compress(empty) {
+			.Ok(f) => f
+			.Err(e) => {
+				t.Fail("Compress(empty) failed: " + e.ToString())
+				return
+			}
+		}
+		match DecompressWithLimit(frame, 1) {
+			.Ok(dec) => t.Equal(dec.Len(), 0)
+			.Err(e) => t.Fail("DecompressWithLimit(empty frame) failed: " + e.ToString())
+		}
+		match DecompressWithCapacity(frame, 1) {
+			.Ok(dec) => t.Equal(dec.Len(), 0)
+			.Err(e) => t.Fail("DecompressWithCapacity(empty frame) failed: " + e.ToString())
+		}
+		match DecompressToString(frame) {
+			.Ok(s) => t.Equal(s, "")
+			.Err(e) => t.Fail("DecompressToString(empty frame) failed: " + e.ToString())
+		}
+		// Streaming path also handles a legal 0-byte frame with unknown content size.
+		match CompressUnknownContentSize(empty, 3) {
+			.Ok(uf) => match DecompressWithLimit(uf, 1) {
+				.Ok(dec) => t.Equal(dec.Len(), 0)
+				.Err(e) => t.Fail("streaming empty frame failed: " + e.ToString())
+			}
+			.Err(e) => t.Fail("CompressUnknownContentSize(empty) failed: " + e.ToString())
+		}
+	}
+}
+
+@Test
+fun TestBackwardCompatibleStructLiterals(t: ^testing.Test) {
+	let err = ZstdError{
+		code: ERR_INVALID_ARGUMENT
+		rawCode: 7 as USize
+		message: "legacy literal"
+	}
+	t.Equal(err.code, ERR_INVALID_ARGUMENT)
+	t.Equal(err.rawCode, 7 as USize)
+	t.Equal(err.message, "legacy literal")
+	let loadErr = LoadError{ code: ERR_LIBRARY_NOT_FOUND; message: "legacy load literal" }
+	t.Equal(loadErr.code, ERR_LIBRARY_NOT_FOUND)
+	t.Equal(loadErr.message, "legacy load literal")
 }
