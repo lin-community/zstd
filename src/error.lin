@@ -79,6 +79,6 @@ def ZstdError {
 
 	pub fun ToString(self) -> String {
 		let name = ErrorCodeName(self.code)
-		name + "(" + I64ToString(self.code as I64) + "): " + self.message
+		name + "(" + (self.code as I64).ToString() + "): " + self.message
 	}
 }

@@ -101,7 +101,7 @@ fun AssertBytesEqual(t: ^testing.Test, got: List[U8], want: List[U8]) {
 	var i: I64 = 0
 	for i < got.Len() && i < want.Len() {
 		if got[i] != want[i] {
-			t.Fail("byte mismatch at index " + I64ToString(i))
+			t.Fail("byte mismatch at index " + i.ToString())
 			return
 		}
 		i += 1
