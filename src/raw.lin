@@ -55,8 +55,10 @@ fun DynOpen(path: String) -> ?*ffi.CVoid {
 		.None => return .None
 	}
 	defer {
+		// SAFETY: pointer was allocated by ToCString/TryAlloc and is freed once after C consumers finish.
 		unsafe alloc.Free(cpath)
 	}
+	// SAFETY: cpath is a valid NUL-terminated C string for this synchronous OS dynamic loader call.
 	unsafe win_load_library(cpath)
 }
 
@@ -67,8 +69,10 @@ fun DynOpen(path: String) -> ?*ffi.CVoid {
 		.None => return .None
 	}
 	defer {
+		// SAFETY: pointer was allocated by ToCString/TryAlloc and is freed once after C consumers finish.
 		unsafe alloc.Free(cpath)
 	}
+	// SAFETY: cpath is a valid NUL-terminated C string for this synchronous OS dynamic loader call.
 	unsafe unix_dlopen(cpath, 1)
 }
 
@@ -85,8 +89,10 @@ fun DynSym(handle: *ffi.CVoid, name: String) -> ?*ffi.CVoid {
 		.None => return .None
 	}
 	defer {
+		// SAFETY: pointer was allocated by ToCString/TryAlloc and is freed once after C consumers finish.
 		unsafe alloc.Free(cname)
 	}
+	// SAFETY: handle is a valid loaded library handle and cname is a valid NUL-terminated C string.
 	unsafe win_get_proc_address(handle, cname)
 }
 
@@ -97,8 +103,10 @@ fun DynSym(handle: *ffi.CVoid, name: String) -> ?*ffi.CVoid {
 		.None => return .None
 	}
 	defer {
+		// SAFETY: pointer was allocated by ToCString/TryAlloc and is freed once after C consumers finish.
 		unsafe alloc.Free(cname)
 	}
+	// SAFETY: handle is a valid loaded library handle and cname is a valid NUL-terminated C string.
 	unsafe unix_dlsym(handle, cname)
 }
 
@@ -111,11 +119,13 @@ fun DynSym(handle: *ffi.CVoid, name: String) -> ?*ffi.CVoid {
 
 @When(BuildTarget.OS == .Windows)
 fun DynClose(handle: *ffi.CVoid) {
+	// SAFETY: handle was opened by DynOpen and is closed at most once when no longer referenced.
 	_ = unsafe win_free_library(handle)
 }
 
 @When(BuildTarget.IS_UNIX)
 fun DynClose(handle: *ffi.CVoid) {
+	// SAFETY: handle was opened by DynOpen and is closed at most once when no longer referenced.
 	_ = unsafe unix_dlclose(handle)
 }
 
@@ -284,8 +294,10 @@ fun LoadApiFromHandle(handle: *ffi.CVoid, path: String) -> ^Api ! LoadError {
 // Literal-initialized loader state (see LIN_ISSUES.md #ISSUE-025/#ISSUE-029/#ISSUE-037):
 // the default API, retired handles and `Channel[Bool]` semaphore are all module globals
 // with literal initializers so dependency packages initialize them on 0.19.x.
+// SAFETY: global library API cache accessed exclusively while holding the loader lock.
 unsafe var gDefaultApi: ?^Api = .None
 // Retired handles stay mapped until process exit to eliminate hot-swap use-after-free.
+// SAFETY: global list of retired library handles accessed exclusively while holding the loader lock.
 unsafe var gRetiredHandles: List[*ffi.CVoid] = []
 // Channel semaphore: token present means locked, empty means unlocked.
 let gLoadLock: Channel[Bool] = Channel[Bool].New(1)
@@ -313,6 +325,7 @@ fun ReleaseLoadLock() {
 }
 
 fun RetireHandleLocked(handle: *ffi.CVoid) {
+	// SAFETY: caller holds the loader lock serializing access to global library state.
 	unsafe {
 		gRetiredHandles.Push(handle)
 	}
@@ -370,10 +383,12 @@ pub fun LoadApiFromCandidates(candidates: List[String]) -> ^Api ! LoadError {
 /// Caller must hold the loader lock.
 fun LoadApiLocked(overridePath: String) -> ^Api ! LoadError {
 	if overridePath == "" {
+		// SAFETY: caller holds the loader lock serializing access to global library state.
 		if let .Some(cached) = unsafe gDefaultApi {
 			return .Ok(cached)
 		}
 		let api = try LoadApiFromCandidatesLocked(CandidateLibraryPaths(""))
+		// SAFETY: caller holds the loader lock serializing access to global library state.
 		unsafe {
 			gDefaultApi = .Some(api)
 		}
@@ -416,6 +431,7 @@ pub fun LoadLibraryFrom(path: String) -> Unit ! LoadError {
 	// switched only after every required symbol resolves.
 	let candidates = if path != "" { ExactPathCandidates(path) } else { CandidateLibraryPaths("") }
 	let api = try LoadApiFromCandidatesLocked(candidates)
+	// SAFETY: caller holds the loader lock serializing access to global library state.
 	let prev = unsafe gDefaultApi
 	unsafe {
 		gDefaultApi = .Some(api)
@@ -446,6 +462,7 @@ pub fun LoadedLibraryPath() -> String {
 	defer {
 		ReleaseLoadLock()
 	}
+	// SAFETY: caller holds the loader lock serializing access to global library state.
 	match unsafe gDefaultApi {
 		.Some(api) => api.path
 		.None => ""
@@ -463,76 +480,91 @@ def Api {
 
 	pub fun VersionNumber(self) -> U32 {
 		let f = self.versionNumber
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call()
 	}
 
 	pub fun VersionString(self) -> ?*U8 {
 		let f = self.versionString
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call()
 	}
 
 	pub fun Compress(self, dst: ?*ffi.CVoid, dstCapacity: USize, src: ?*ffi.CVoid, srcSize: USize, compressionLevel: I32) -> USize {
 		let f = self.compress
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(dst, dstCapacity, src, srcSize, compressionLevel)
 	}
 
 	pub fun Decompress(self, dst: ?*ffi.CVoid, dstCapacity: USize, src: ?*ffi.CVoid, compressedSize: USize) -> USize {
 		let f = self.decompress
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(dst, dstCapacity, src, compressedSize)
 	}
 
 	pub fun GetFrameContentSize(self, src: ?*ffi.CVoid, srcSize: USize) -> U64 {
 		let f = self.getFrameContentSize
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(src, srcSize)
 	}
 
 	pub fun CompressBound(self, srcSize: USize) -> USize {
 		let f = self.compressBound
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(srcSize)
 	}
 
 	pub fun IsError(self, result: USize) -> U32 {
 		let f = self.isError
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(result)
 	}
 
 	pub fun GetErrorName(self, result: USize) -> ?*U8 {
 		let f = self.getErrorName
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(result)
 	}
 
 	pub fun MaxCLevel(self) -> I32 {
 		let f = self.maxCLevel
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call()
 	}
 
 	pub fun CreateCCtx(self) -> ?*CCtx {
 		let f = self.createCCtx
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call()
 	}
 
 	pub fun FreeCCtx(self, cctx: ?*CCtx) -> USize {
 		let f = self.freeCCtx
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(cctx)
 	}
 
 	pub fun CompressCCtx(self, cctx: ?*CCtx, dst: ?*ffi.CVoid, dstCapacity: USize, src: ?*ffi.CVoid, srcSize: USize, compressionLevel: I32) -> USize {
 		let f = self.compressCCtx
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(cctx, dst, dstCapacity, src, srcSize, compressionLevel)
 	}
 
 	pub fun CreateDCtx(self) -> ?*DCtx {
 		let f = self.createDCtx
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call()
 	}
 
 	pub fun FreeDCtx(self, dctx: ?*DCtx) -> USize {
 		let f = self.freeDCtx
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(dctx)
 	}
 
 	pub fun DecompressDCtx(self, dctx: ?*DCtx, dst: ?*ffi.CVoid, dstCapacity: USize, src: ?*ffi.CVoid, srcSize: USize) -> USize {
 		let f = self.decompressDCtx
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(dctx, dst, dstCapacity, src, srcSize)
 	}
 }
@@ -571,36 +603,43 @@ fun LoadStreamingApi(api: ^Api) -> StreamingApi ! LoadError {
 def StreamingApi {
 	pub fun InitDStream(self, dstream: ?*DStream) -> USize {
 		let f = self.initDStream
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(dstream)
 	}
 
 	pub fun DecompressStream(self, dstream: ?*DStream, output: *ZstdOutBuffer, input: *ZstdInBuffer) -> USize {
 		let f = self.decompressStream
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(dstream, output, input)
 	}
 
 	pub fun CreateCStream(self) -> ?*CStream {
 		let f = self.createCStream
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call()
 	}
 
 	pub fun FreeCStream(self, cstream: ?*CStream) -> USize {
 		let f = self.freeCStream
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(cstream)
 	}
 
 	pub fun InitCStream(self, cstream: ?*CStream, level: I32) -> USize {
 		let f = self.initCStream
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(cstream, level)
 	}
 
 	pub fun CompressStream(self, cstream: ?*CStream, output: *ZstdOutBuffer, input: *ZstdInBuffer) -> USize {
 		let f = self.compressStream
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(cstream, output, input)
 	}
 
 	pub fun EndStream(self, cstream: ?*CStream, output: *ZstdOutBuffer) -> USize {
 		let f = self.endStream
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(cstream, output)
 	}
 }

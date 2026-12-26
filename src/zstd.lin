@@ -26,6 +26,7 @@ fun LoadZstdApi(libPath: String) -> ^Api ! ZstdError {
 
 fun ZstdErrFromCode(api: ^Api, rawCode: USize) -> ZstdError {
 	let msg = match api.GetErrorName(rawCode) {
+		// SAFETY: pointer is a non-null NUL-terminated C string returned by the native library for this scope.
 		.Some(p) => unsafe sffi.StringFromC(p)
 		.None => "unknown libzstd error"
 	}
@@ -144,12 +145,14 @@ fun CompressWithApi(api: ^Api, cctx: ?*CCtx, src: List[U8], level: I32) -> List[
 	}
 
 	let dstBuf = List[U8].WithCapacity(dstCap)
+	// SAFETY: buffer capacity is pre-allocated and all elements up to the new length are written before read.
 	unsafe dstBuf.SetLen(dstCap)
 	var written: USize = 0
 	if srcLen == 0 {
 		let emptySrc = ffi.CStr("")
 		let dstSlice = dstBuf[0..dstCap]
 		fixed (dstSlice) {
+			// SAFETY: buffer is pinned by the enclosing fixed block and remains valid for the duration of this FFI call.
 			let dstOpt: ?*ffi.CVoid = .Some((unsafe dstSlice.AsPtr()) as *ffi.CVoid)
 			let srcOpt: ?*ffi.CVoid = .Some(emptySrc as *ffi.CVoid)
 			match cctx {
@@ -165,6 +168,7 @@ fun CompressWithApi(api: ^Api, cctx: ?*CCtx, src: List[U8], level: I32) -> List[
 		let srcSlice = src[0..srcLen]
 		let dstSlice = dstBuf[0..dstCap]
 		fixed (srcSlice, dstSlice) {
+			// SAFETY: buffer is pinned by the enclosing fixed block and remains valid for the duration of this FFI call.
 			let srcOpt: ?*ffi.CVoid = .Some((unsafe srcSlice.AsPtr()) as *ffi.CVoid)
 			let dstOpt: ?*ffi.CVoid = .Some((unsafe dstSlice.AsPtr()) as *ffi.CVoid)
 			match cctx {
@@ -183,6 +187,7 @@ fun CompressWithApi(api: ^Api, cctx: ?*CCtx, src: List[U8], level: I32) -> List[
 	if writtenLen < 0 || writtenLen > dstCap {
 		return .Err(ZstdError.New(ERR_ZSTD_FAILURE, "zstd compression returned an invalid output size"))
 	}
+	// SAFETY: buffer capacity is pre-allocated and all elements up to the new length are written before read.
 	unsafe dstBuf.SetLen(writtenLen)
 	.Ok(dstBuf)
 }
@@ -211,9 +216,11 @@ fun CompressUnknownContentSizeWithApi(api: ^Api, src: List[U8], level: I32) -> L
 	fixed (srcSlice) {
 		var srcPtr: ?*ffi.CVoid = .None
 		if srcLen > 0 {
+			// SAFETY: buffer is pinned by the enclosing fixed block and remains valid for the duration of this FFI call.
 			srcPtr = .Some((unsafe srcSlice.AsPtr()) as *ffi.CVoid)
 		}
 		var inBuf = ZstdInBuffer{ src: srcPtr; size: srcLen as USize; pos: 0 }
+		// SAFETY: stack local remains alive and exclusively referenced for the duration of this synchronous FFI call.
 		let inPtr = unsafe &inBuf
 		for !finished {
 			guard += 1
@@ -224,17 +231,20 @@ fun CompressUnknownContentSizeWithApi(api: ^Api, src: List[U8], level: I32) -> L
 			if out.Cap() - oldLen < STREAM_CHUNK_BYTES {
 				out.Reserve(STREAM_CHUNK_BYTES)
 			}
+			// SAFETY: buffer capacity is pre-allocated and all elements up to the new length are written before read.
 			unsafe out.SetLen(oldLen + STREAM_CHUNK_BYTES)
 			let outSlice = out[oldLen..oldLen + STREAM_CHUNK_BYTES]
 			var outBuf = ZstdOutBuffer{ dst: .None; size: STREAM_CHUNK_BYTES as USize; pos: 0 }
 			var rc: USize = 0
 			let prevIn = inBuf.pos
 			fixed (outSlice) {
+				// SAFETY: outSlice is pinned by fixed for the duration of this FFI call.
 				outBuf = ZstdOutBuffer{
 					dst: .Some((unsafe outSlice.AsPtr()) as *ffi.CVoid)
 					size: STREAM_CHUNK_BYTES as USize
 					pos: 0
 				}
+				// SAFETY: stack local remains alive and exclusively referenced for the duration of this synchronous FFI call.
 				let outPtr = unsafe &outBuf
 				if inBuf.pos < inBuf.size {
 					rc = streamApi.CompressStream(csOpt, outPtr, inPtr)
@@ -246,6 +256,7 @@ fun CompressUnknownContentSizeWithApi(api: ^Api, src: List[U8], level: I32) -> L
 			if produced < 0 || produced > STREAM_CHUNK_BYTES {
 				return .Err(ZstdError.New(ERR_ZSTD_FAILURE, "zstd streaming compression returned an invalid size"))
 			}
+			// SAFETY: buffer capacity is pre-allocated and all elements up to the new length are written before read.
 			unsafe out.SetLen(oldLen + produced)
 			if api.IsError(rc) != 0 { return .Err(ZstdErrFromCode(api, rc)) }
 			if inBuf.pos >= inBuf.size && rc == 0 {
@@ -272,6 +283,7 @@ fun FrameContentSizeWithApi(api: ^Api, src: List[U8]) -> U64 ! ZstdError {
 	var size: U64 = 0
 	let srcSlice = src[0..srcLen]
 	fixed (srcSlice) {
+		// SAFETY: buffer is pinned by the enclosing fixed block and remains valid for the duration of this FFI call.
 		let srcOpt: ?*ffi.CVoid = .Some((unsafe srcSlice.AsPtr()) as *ffi.CVoid)
 		size = api.GetFrameContentSize(srcOpt, srcLen as USize)
 	}
@@ -300,9 +312,11 @@ fun DecompressWithApiCapacity(api: ^Api, dctx: ?*DCtx, src: List[U8], dstCap: I6
 		// Empty frames still need validation; use a non-null 1-byte scratch backing so
 		// AsPtr is never called on an empty slice while telling libzstd capacity is zero.
 		let scratch = List[U8].WithCapacity(1)
+		// SAFETY: buffer capacity is pre-allocated and all elements up to the new length are written before read.
 		unsafe scratch.SetLen(1)
 		let scratchSlice = scratch[0..1]
 		fixed (srcSlice, scratchSlice) {
+			// SAFETY: buffer is pinned by the enclosing fixed block and remains valid for the duration of this FFI call.
 			let srcOpt: ?*ffi.CVoid = .Some((unsafe srcSlice.AsPtr()) as *ffi.CVoid)
 			let dstOpt: ?*ffi.CVoid = .Some((unsafe scratchSlice.AsPtr()) as *ffi.CVoid)
 			match dctx {
@@ -323,9 +337,11 @@ fun DecompressWithApiCapacity(api: ^Api, dctx: ?*DCtx, src: List[U8], dstCap: I6
 	}
 
 	let dstBuf = List[U8].WithCapacity(dstCap)
+	// SAFETY: buffer capacity is pre-allocated and all elements up to the new length are written before read.
 	unsafe dstBuf.SetLen(dstCap)
 	let dstSlice = dstBuf[0..dstCap]
 	fixed (srcSlice, dstSlice) {
+		// SAFETY: buffer is pinned by the enclosing fixed block and remains valid for the duration of this FFI call.
 		let srcOpt: ?*ffi.CVoid = .Some((unsafe srcSlice.AsPtr()) as *ffi.CVoid)
 		let dstOpt: ?*ffi.CVoid = .Some((unsafe dstSlice.AsPtr()) as *ffi.CVoid)
 		match dctx {
@@ -342,6 +358,7 @@ fun DecompressWithApiCapacity(api: ^Api, dctx: ?*DCtx, src: List[U8], dstCap: I6
 	if writtenLen < 0 || writtenLen > dstCap {
 		return .Err(ZstdError.New(ERR_ZSTD_FAILURE, "zstd decompression returned an invalid output size"))
 	}
+	// SAFETY: buffer capacity is pre-allocated and all elements up to the new length are written before read.
 	unsafe dstBuf.SetLen(writtenLen)
 	.Ok(dstBuf)
 }
@@ -382,11 +399,13 @@ fun DecompressUnknownWithApi(api: ^Api, dctx: ?*DCtx, src: List[U8], maxBytes: I
 	let srcSlice = src[0..srcLen]
 	var frameDone = false
 	fixed (srcSlice) {
+		// SAFETY: srcSlice is pinned by fixed for the duration of this FFI call.
 		var inBuf = ZstdInBuffer{
 			src: .Some((unsafe srcSlice.AsPtr()) as *ffi.CVoid)
 			size: srcLen as USize
 			pos: 0
 		}
+		// SAFETY: stack local remains alive and exclusively referenced for the duration of this synchronous FFI call.
 		let inPtr = unsafe &inBuf
 		for !frameDone {
 			let oldLen = out.Len()
@@ -398,17 +417,20 @@ fun DecompressUnknownWithApi(api: ^Api, dctx: ?*DCtx, src: List[U8], maxBytes: I
 			if out.Cap() - oldLen < probe {
 				out.Reserve(probe)
 			}
+			// SAFETY: buffer capacity is pre-allocated and all elements up to the new length are written before read.
 			unsafe out.SetLen(oldLen + probe)
 			let outSlice = out[oldLen..oldLen + probe]
 			var outBuf = ZstdOutBuffer{ dst: .None; size: probe as USize; pos: 0 }
 			var rc: USize = 0
 			let prevIn = inBuf.pos
 			fixed (outSlice) {
+				// SAFETY: outSlice is pinned by fixed for the duration of this FFI call.
 				outBuf = ZstdOutBuffer{
 					dst: .Some((unsafe outSlice.AsPtr()) as *ffi.CVoid)
 					size: probe as USize
 					pos: 0
 				}
+				// SAFETY: stack local remains alive and exclusively referenced for the duration of this synchronous FFI call.
 				let outPtr = unsafe &outBuf
 				rc = streamApi.DecompressStream(ctxOpt, outPtr, inPtr)
 			}
@@ -416,6 +438,7 @@ fun DecompressUnknownWithApi(api: ^Api, dctx: ?*DCtx, src: List[U8], maxBytes: I
 			if produced < 0 || produced > probe {
 				return .Err(ZstdError.New(ERR_ZSTD_FAILURE, "zstd streaming decompression returned an invalid size"))
 			}
+			// SAFETY: buffer capacity is pre-allocated and all elements up to the new length are written before read.
 			unsafe out.SetLen(oldLen + produced)
 			if api.IsError(rc) != 0 { return .Err(ZstdErrFromCode(api, rc)) }
 			if out.Len() > maxBytes {
@@ -467,6 +490,7 @@ pub fun VersionNumber() -> U32 ! ZstdError {
 pub fun VersionString() -> String ! ZstdError {
 	let api = try LoadZstdApi("")
 	match api.VersionString() {
+		// SAFETY: pointer is a non-null NUL-terminated C string returned by the native library for this scope.
 		.Some(p) => .Ok(unsafe sffi.StringFromC(p))
 		.None => .Ok("")
 	}
