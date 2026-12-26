@@ -8,6 +8,7 @@ pub const ERR_CONTENT_SIZE_ERROR: I32 = -5
 pub const ERR_ALLOCATION_FAILED: I32 = -6
 pub const ERR_ZSTD_FAILURE: I32 = -7
 pub const ERR_INVALID_ARGUMENT: I32 = -8
+pub const ERR_DECOMPRESS_LIMIT: I32 = -9
 
 /// Returns a human-readable symbolic name for a `zstd` error code.
 pub fun ErrorCodeName(code: I32) -> String {
@@ -20,6 +21,7 @@ pub fun ErrorCodeName(code: I32) -> String {
 		-6 => "ERR_ALLOCATION_FAILED"
 		-7 => "ERR_ZSTD_FAILURE"
 		-8 => "ERR_INVALID_ARGUMENT"
+		-9 => "ERR_DECOMPRESS_LIMIT"
 		_ => "ERR_UNKNOWN"
 	}
 }
@@ -67,10 +69,16 @@ def ZstdError {
 		self.code == ERR_CONTENT_SIZE_UNKNOWN
 	}
 
+	/// Returns `true` if decompression was aborted because output exceeded the configured budget.
+
+	pub fun IsDecompressLimit(self) -> Bool {
+		self.code == ERR_DECOMPRESS_LIMIT
+	}
+
 	/// Formats the error as a readable diagnostic string.
 
 	pub fun ToString(self) -> String {
 		let name = ErrorCodeName(self.code)
-		name + "(" + I64ToString(self.code as I64) + "): " + self.message
+		name + "(" + (self.code as I64).ToString() + "): " + self.message
 	}
 }

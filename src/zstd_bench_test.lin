@@ -1,0 +1,85 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+const BENCH_PAYLOAD_BYTES: I64 = 65536
+
+fun BenchPayload() -> List[U8] {
+	let n = BENCH_PAYLOAD_BYTES
+	let out = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push((i % 64 * 3 + 7 & 0xFF) as U8)
+		i += 1
+	}
+	out
+}
+
+fun BenchForgedHeader() -> List[U8] {
+	let header: List[U8] = [0x28, 0xB5, 0x2F, 0xFD, 0xE0, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00]
+	header
+}
+
+@Bench
+fun BenchCompress64K(b: ^testing.Bench) {
+	let payload = BenchPayload()
+	if !IsAvailable() { return }
+	b.SetBytes(BENCH_PAYLOAD_BYTES)
+	b.Iter(() => {
+		match CompressLevel(payload, 3) {
+			.Ok(frame) => b.Keep(frame.Len())
+			.Err(e) => b.Keep(e.code)
+		}
+	})
+}
+
+@Bench
+fun BenchDecompress64K(b: ^testing.Bench) {
+	let payload = BenchPayload()
+	if !IsAvailable() { return }
+	let frame = match CompressLevel(payload, 3) {
+		.Ok(f) => f
+		.Err(e) => {
+			b.Keep(e.code)
+			return
+		}
+	}
+	b.SetBytes(BENCH_PAYLOAD_BYTES)
+	b.Iter(() => {
+		match Decompress(frame) {
+			.Ok(dec) => b.Keep(dec.Len())
+			.Err(e) => b.Keep(e.code)
+		}
+	})
+}
+
+@Bench
+fun BenchDecompressWithLimit64K(b: ^testing.Bench) {
+	let payload = BenchPayload()
+	if !IsAvailable() { return }
+	let frame = match CompressLevel(payload, 3) {
+		.Ok(f) => f
+		.Err(e) => {
+			b.Keep(e.code)
+			return
+		}
+	}
+	b.SetBytes(BENCH_PAYLOAD_BYTES)
+	b.Iter(() => {
+		match DecompressWithLimit(frame, BENCH_PAYLOAD_BYTES) {
+			.Ok(dec) => b.Keep(dec.Len())
+			.Err(e) => b.Keep(e.code)
+		}
+	})
+}
+
+@Bench
+fun BenchForgedHeaderBudgetReject(b: ^testing.Bench) {
+	let forged = BenchForgedHeader()
+	b.Iter(() => {
+		match DecompressWithLimit(forged, 1024) {
+			.Ok(dec) => b.Keep(dec.Len())
+			.Err(e) => b.Keep(e.code)
+		}
+	})
+}

@@ -24,6 +24,8 @@ fun TestConstantsAndErrorHandling(t: ^testing.Test) {
 	t.Equal(ErrorCodeName(ERR_ALLOCATION_FAILED), "ERR_ALLOCATION_FAILED")
 	t.Equal(ErrorCodeName(ERR_ZSTD_FAILURE), "ERR_ZSTD_FAILURE")
 	t.Equal(ErrorCodeName(ERR_INVALID_ARGUMENT), "ERR_INVALID_ARGUMENT")
+	t.Equal(ErrorCodeName(ERR_DECOMPRESS_LIMIT), "ERR_DECOMPRESS_LIMIT")
+	t.Equal(DEFAULT_MAX_DECOMPRESS_BYTES, 268435456)
 
 	let missing = ZstdError.FromLoadError(LoadError.New(ERR_LIBRARY_NOT_FOUND, "missing libzstd"))
 	t.Assert(missing.IsLibraryMissing())
@@ -38,6 +40,10 @@ fun TestConstantsAndErrorHandling(t: ^testing.Test) {
 
 	let unknown = ZstdError.New(ERR_CONTENT_SIZE_UNKNOWN, "unknown frame size")
 	t.Assert(unknown.IsContentSizeUnknown())
+
+	let limited = ZstdError.New(ERR_DECOMPRESS_LIMIT, "output limit exceeded")
+	t.Assert(limited.IsDecompressLimit())
+	t.Assert(!limited.IsContextClosed())
 
 	let native = ZstdError.FromZstdCode(42, "Corrupted block detected")
 	t.Equal(native.code, ERR_ZSTD_FAILURE)
@@ -95,7 +101,7 @@ fun AssertBytesEqual(t: ^testing.Test, got: List[U8], want: List[U8]) {
 	var i: I64 = 0
 	for i < got.Len() && i < want.Len() {
 		if got[i] != want[i] {
-			t.Fail("byte mismatch at index " + I64ToString(i))
+			t.Fail("byte mismatch at index " + i.ToString())
 			return
 		}
 		i += 1
@@ -342,4 +348,532 @@ fun TestInvalidCompressedDataErrors(t: ^testing.Test) {
 		.Ok(_) => t.Fail("expected error decompressing truncated frame")
 		.Err(e) => t.Assert(e.message.Len() > 0)
 	}
+}
+
+@Test
+fun TestContentSizeConversionAndBulkCopy(t: ^testing.Test) {
+	match ContentSizeToCapacity(0 as U64) {
+		.Ok(c) => t.Equal(c, 0)
+		.Err(e) => t.Fail("unexpected error: " + e.ToString())
+	}
+	match ContentSizeToCapacity(65536 as U64) {
+		.Ok(c) => t.Equal(c, 65536)
+		.Err(e) => t.Fail("unexpected error: " + e.ToString())
+	}
+	match ContentSizeToCapacity(0x7FFFFFFFFFFFFFFF as U64) {
+		.Ok(c) => t.Assert(c > 0)
+		.Err(e) => t.Fail("unexpected error: " + e.ToString())
+	}
+	match ContentSizeToCapacity(0x8000000000000000 as U64) {
+		.Ok(_) => t.Fail("expected overflow error for content size > I64_MAX")
+		.Err(e) => t.Equal(e.code, ERR_INVALID_ARGUMENT)
+	}
+	match ContentSizeToCapacity(0xFFFFFFFFFFFFFFFF as U64) {
+		.Ok(_) => t.Fail("expected overflow error for max U64 content size")
+		.Err(e) => t.Equal(e.code, ERR_INVALID_ARGUMENT)
+	}
+
+	let empty = StringToBytes("")
+	t.Equal(empty.Len(), 0)
+	let bytes = StringToBytes("Lin Zstd")
+	t.Equal(bytes.Len(), 8)
+	t.Equal(bytes[0], 76 as U8)
+	t.Equal(bytes[7], 100 as U8)
+}
+
+@Test
+fun TestLoaderIteratesCandidatesOnMissingSymbols(t: ^testing.Test) {
+	let missing = "__lin_zstd_missing_candidate_path__"
+	let paths: List[String] = []
+	let sysLib = if HostOsName() == "windows" {
+		"kernel32.dll"
+	} else if HostOsName() == "macos" {
+		"/usr/lib/libSystem.B.dylib"
+	} else {
+		"libc.so.6"
+	}
+	paths.Push(sysLib)
+	paths.Push(missing)
+	match LoadApiFromCandidates(paths) {
+		.Ok(_) => t.Fail("expected LoadApiFromCandidates to fail on system library")
+		.Err(e) => {
+			t.Assert(e.message.Contains(missing))
+			t.Assert(e.message.Contains(sysLib))
+			if e.code == ERR_SYMBOL_NOT_FOUND {
+				t.Assert(e.message.Contains("missing symbol"))
+			} else {
+				t.Equal(e.code, ERR_LIBRARY_NOT_FOUND)
+			}
+		}
+	}
+
+	let none: List[String] = []
+	match LoadApiFromCandidates(none) {
+		.Ok(_) => t.Fail("expected library-not-found error")
+		.Err(e) => t.Equal(e.code, ERR_LIBRARY_NOT_FOUND)
+	}
+}
+
+@Test
+fun TestConcurrentDefaultLoader(t: ^testing.Test) {
+	let tasks: List[Task[I64]] = []
+	var i: I64 = 0
+	for i < 8 {
+		tasks.Push(spawn {
+			match LoadApi("") {
+				.Ok(api) => api.Handle() as USize as I64
+				.Err(_) => 0
+			}
+		})
+		i += 1
+	}
+	var first: I64 = -1
+	for tk in tasks {
+		let h = tk.Join()
+		if first == -1 {
+			first = h
+		} else {
+			t.Equal(h, first)
+		}
+	}
+}
+
+@Test
+fun TestLoadLibraryFromMissingPathFailsCleanly(t: ^testing.Test) {
+	match LoadLibraryFrom("__lin_zstd_missing_library__.dylib") {
+		.Ok(_) => t.Fail("expected LoadLibraryFrom to fail")
+		.Err(e) => t.Assert(e.code == ERR_LIBRARY_NOT_FOUND || e.code == ERR_SYMBOL_NOT_FOUND)
+	}
+}
+
+fun HostSystemLibraryForSymbolMiss() -> String {
+	if HostOsName() == "windows" {
+		"kernel32.dll"
+	} else if HostOsName() == "macos" {
+		"/usr/lib/libSystem.B.dylib"
+	} else {
+		"libc.so.6"
+	}
+}
+
+@Test
+fun TestLoadLibraryFromMissingPathPreservesLoadedState(t: ^testing.Test) {
+	let wasAvailable = IsAvailable()
+	let beforePath = LoadedLibraryPath()
+	var firstHandle: USize = 0
+	if wasAvailable {
+		match LoadApi("") {
+			.Ok(api) => {
+				firstHandle = api.Handle() as USize
+			}
+			.Err(e) => {
+				t.Fail("cached LoadApi failed: " + e.ToString())
+				return
+			}
+		}
+	}
+	let missing = "__lin_zstd_missing_library__.dylib"
+	match LoadLibraryFrom(missing) {
+		.Ok(_) => t.Fail("expected missing explicit library path to fail")
+		.Err(err) => {
+			t.Equal(err.code, ERR_LIBRARY_NOT_FOUND)
+			t.Assert(err.message.Contains(missing))
+		}
+	}
+	t.Equal(LoadedLibraryPath(), beforePath)
+	t.Equal(IsAvailable(), wasAvailable)
+	if wasAvailable {
+		match LoadApi("") {
+			.Ok(api) => {
+				t.Equal(api.Handle() as USize, firstHandle)
+				t.Equal(api.LibraryPath(), beforePath)
+			}
+			.Err(e) => t.Fail("cached API lost after failed explicit load: " + e.ToString())
+		}
+	}
+	// Explicit LoadApi(non-empty) must also fail cleanly without changing cached state.
+	match LoadApi(missing) {
+		.Ok(_) => t.Fail("expected explicit LoadApi missing path to fail")
+		.Err(err) => {
+			t.Equal(err.code, ERR_LIBRARY_NOT_FOUND)
+			t.Assert(err.message.Contains(missing))
+		}
+	}
+	t.Equal(LoadedLibraryPath(), beforePath)
+	t.Equal(IsAvailable(), wasAvailable)
+}
+
+@Test
+fun TestLoadLibraryFromExplicitSymbolMissPreservesLoadedState(t: ^testing.Test) {
+	let sysLib = HostSystemLibraryForSymbolMiss()
+	let wasAvailable = IsAvailable()
+	let beforePath = LoadedLibraryPath()
+	var firstHandle: USize = 0
+	if wasAvailable {
+		match LoadApi("") {
+			.Ok(api) => {
+				firstHandle = api.Handle() as USize
+			}
+			.Err(e) => {
+				t.Fail("cached LoadApi failed: " + e.ToString())
+				return
+			}
+		}
+	}
+	match LoadLibraryFrom(sysLib) {
+		.Ok(_) => t.Fail("expected symbol-less explicit library to fail")
+		.Err(err) => {
+			t.Equal(err.code, ERR_SYMBOL_NOT_FOUND)
+			t.Assert(err.message.Contains("missing symbol"))
+			t.Assert(err.message.Contains(sysLib))
+		}
+	}
+	t.Equal(LoadedLibraryPath(), beforePath)
+	t.Equal(IsAvailable(), wasAvailable)
+	if wasAvailable {
+		match LoadApi("") {
+			.Ok(api) => {
+				t.Equal(api.Handle() as USize, firstHandle)
+				t.Equal(api.LibraryPath(), beforePath)
+			}
+			.Err(e) => t.Fail("cached API lost after failed symbol-miss load: " + e.ToString())
+		}
+	}
+	match LoadApi(sysLib) {
+		.Ok(_) => t.Fail("expected explicit LoadApi symbol-less library to fail")
+		.Err(err) => t.Equal(err.code, ERR_SYMBOL_NOT_FOUND)
+	}
+	t.Equal(LoadedLibraryPath(), beforePath)
+	t.Equal(IsAvailable(), wasAvailable)
+}
+
+@Test
+fun TestReplacedDefaultApiRemainsCallable(t: ^testing.Test) {
+	if !IsAvailable() { return }
+	let oldApi = match LoadApi("") {
+		.Ok(api) => api
+		.Err(e) => {
+			t.Fail("cached LoadApi failed: " + e.ToString())
+			return
+		}
+	}
+	let beforeNum = oldApi.VersionNumber()
+	let activePath = LoadedLibraryPath()
+	match LoadLibraryFrom(activePath) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("LoadLibraryFrom active path failed: " + e.ToString())
+			return
+		}
+	}
+	// Replaced handle is retired, not dlclosed, so earlier API table stays callable.
+	t.Equal(oldApi.VersionNumber(), beforeNum)
+	match LoadApi("") {
+		.Ok(api) => t.Assert(api.Handle() as USize != 0 as USize)
+		.Err(e) => t.Fail("LoadApi after swap failed: " + e.ToString())
+	}
+}
+
+fun ConcurrentLoaderWorker(id: I64, wasAvailable: Bool, expectedPath: String, iters: I64) -> I64 {
+	let missing = "nonexistent_zstd_concurrent_path_999.so"
+	var ok: I64 = 1
+	var j: I64 = 0
+	for j < iters {
+		let lane = id % 6
+		if lane == 0 {
+			match LoadApi("") {
+				.Ok(api) => {
+					if api.Handle() as USize as I64 == 0 {
+						ok = 0
+					}
+					if !wasAvailable || api.LibraryPath() != expectedPath {
+						ok = 0
+					}
+				}
+				.Err(_) => {
+					if wasAvailable {
+						ok = 0
+					}
+				}
+			}
+		} else if lane == 1 {
+			if IsAvailable() != wasAvailable {
+				ok = 0
+			}
+		} else if lane == 2 {
+			if LoadedLibraryPath() != expectedPath {
+				ok = 0
+			}
+		} else if lane == 3 {
+			match LoadLibraryFrom("") {
+				.Ok(_) => {
+					if !wasAvailable {
+						ok = 0
+					}
+				}
+				.Err(_) => {
+					if wasAvailable {
+						ok = 0
+					}
+				}
+			}
+		} else if lane == 4 {
+			match LoadLibraryFrom(missing) {
+				.Ok(_) => {
+					ok = 0
+				}
+				.Err(_) => {}
+			}
+		} else {
+			match LoadApi(missing) {
+				.Ok(_) => {
+					ok = 0
+				}
+				.Err(_) => {}
+			}
+		}
+		j += 1
+	}
+	ok
+}
+
+@Test
+fun TestConcurrentLoaderOperationsRaceSafe(t: ^testing.Test) {
+	let wasAvailable = IsAvailable()
+	let expectedPath = LoadedLibraryPath()
+	let tasks: List[Task[I64]] = []
+	var i: I64 = 0
+	for i < 8 {
+		let id = i
+		let available = wasAvailable
+		let path = expectedPath
+		tasks.Push(spawn { ConcurrentLoaderWorker(id, available, path, 12) })
+		i += 1
+	}
+	for tk in tasks {
+		t.Equal(tk.Join(), 1)
+	}
+	t.Equal(LoadedLibraryPath(), expectedPath)
+	t.Equal(IsAvailable(), wasAvailable)
+}
+
+// --- RW-1 Adversarial Budget / Limit / Regression Tests ---
+
+/// Frame header with 8-byte `Frame_Content_Size = 4 GiB` (magic + FCS_flag=3 | singleSegment).
+fun ForgedFrameHeader4GiB() -> List[U8] {
+	let header: List[U8] = [0x28, 0xB5, 0x2F, 0xFD, 0xE0, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00]
+	header
+}
+
+/// Frame header with 4-byte `Frame_Content_Size = 0xFFFFFFFF` (~4 GiB).
+fun ForgedFrameHeader4GiB32Bit() -> List[U8] {
+	let header: List[U8] = [0x28, 0xB5, 0x2F, 0xFD, 0xA0, 0xFF, 0xFF, 0xFF, 0xFF]
+	header
+}
+
+@Test
+fun TestAdversarialForgedFrameContentSizeRejected(t: ^testing.Test) {
+	let forged8 = ForgedFrameHeader4GiB()
+	match DecompressWithLimit(forged8, 1024) {
+		.Ok(_) => t.Fail("expected 8-byte forged 4 GiB content size to be rejected")
+		.Err(e) => {
+			t.Equal(e.code, ERR_DECOMPRESS_LIMIT)
+			t.Assert(e.IsDecompressLimit())
+			t.Assert(e.message.Contains("limit"))
+		}
+	}
+	match Decompress(forged8) {
+		.Ok(_) => t.Fail("expected default Decompress budget to reject forged 4 GiB frame")
+		.Err(e) => t.Equal(e.code, ERR_DECOMPRESS_LIMIT)
+	}
+	let forged4 = ForgedFrameHeader4GiB32Bit()
+	match DecompressWithLimit(forged4, 1024) {
+		.Ok(_) => t.Fail("expected 4-byte forged ~4 GiB content size to be rejected")
+		.Err(e) => t.Equal(e.code, ERR_DECOMPRESS_LIMIT)
+	}
+	match Decompress(forged4) {
+		.Ok(_) => t.Fail("expected default Decompress budget to reject forged 32-bit frame")
+		.Err(e) => t.Equal(e.code, ERR_DECOMPRESS_LIMIT)
+	}
+	// Truncated/invalid headers are still structured content-size errors.
+	let short: List[U8] = [0x28, 0xB5]
+	match Decompress(short) {
+		.Ok(_) => t.Fail("expected truncated header rejection")
+		.Err(e) => t.Equal(e.code, ERR_CONTENT_SIZE_ERROR)
+	}
+}
+
+@Test
+fun TestAdversarialStreamingBombAbortsEarly(t: ^testing.Test) {
+	// Unknown-size header (FCS flag 0, not single-segment, 1-byte window descriptor).
+	let unknownHeader: List[U8] = [0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00, 0x01, 0x00]
+	if !IsAvailable() {
+		// Offline: budget validation must still reject non-positive limits before loading C.
+		match DecompressWithLimit(unknownHeader, 0) {
+			.Ok(_) => t.Fail("expected maxBytes=0 rejection")
+			.Err(e) => t.Equal(e.code, ERR_INVALID_ARGUMENT)
+		}
+		return
+	}
+	let bombLen: I64 = 262144
+	let bomb: List[U8] = List[U8].WithCapacity(bombLen)
+	var i: I64 = 0
+	for i < bombLen {
+		bomb.Push(0 as U8)
+		i += 1
+	}
+	let unknownFrame = match CompressUnknownContentSize(bomb, 3) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("CompressUnknownContentSize failed: " + e.ToString())
+			return
+		}
+	}
+	// Confirm the frame genuinely omits Frame_Content_Size.
+	match FrameContentSize(unknownFrame) {
+		.Ok(_) => t.Fail("expected unknown Frame_Content_Size")
+		.Err(e) => t.Equal(e.code, ERR_CONTENT_SIZE_UNKNOWN)
+	}
+	// Streaming bomb must abort at the small limit without materializing the full output.
+	match DecompressWithLimit(unknownFrame, 1024) {
+		.Ok(_) => t.Fail("expected streaming bomb to abort at 1024-byte limit")
+		.Err(e) => {
+			t.Equal(e.code, ERR_DECOMPRESS_LIMIT)
+			t.Assert(e.IsDecompressLimit())
+		}
+	}
+	match DecompressWithLimit(unknownFrame, 65536) {
+		.Ok(_) => t.Fail("expected streaming bomb to abort at 64 KiB limit")
+		.Err(e) => t.Equal(e.code, ERR_DECOMPRESS_LIMIT)
+	}
+	// The same frame decodes cleanly within a sufficient budget.
+	match DecompressWithLimit(unknownFrame, bombLen) {
+		.Ok(dec) => {
+			t.Equal(dec.Len(), bombLen)
+			if dec.Len() > 0 {
+				t.Equal(dec[0], 0 as U8)
+				t.Equal(dec[dec.Len() - 1], 0 as U8)
+			}
+		}
+		.Err(e) => t.Fail("DecompressWithLimit(unknown, full) failed: " + e.ToString())
+	}
+	match Decompress(unknownFrame) {
+		.Ok(dec) => t.Equal(dec.Len(), bombLen)
+		.Err(e) => t.Fail("Decompress(unknown) failed: " + e.ToString())
+	}
+	// Reusable Decompressor applies the same streaming budget and limit.
+	let decomp = match Decompressor.New() {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("Decompressor.New failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		_ = decomp.Close()
+	}
+	match decomp.DecompressWithLimit(unknownFrame, 2048) {
+		.Ok(_) => t.Fail("expected reusable Decompressor streaming bomb abort")
+		.Err(e) => t.Equal(e.code, ERR_DECOMPRESS_LIMIT)
+	}
+	match decomp.Decompress(unknownFrame) {
+		.Ok(dec) => t.Equal(dec.Len(), bombLen)
+		.Err(e) => t.Fail("reusable Decompressor.Decompress(unknown) failed: " + e.ToString())
+	}
+}
+
+@Test
+fun TestAdversarialMaxBytesNonPositiveRejected(t: ^testing.Test) {
+	let sample: List[U8] = [0x28, 0xB5, 0x2F, 0xFD]
+	match DecompressWithLimit(sample, 0) {
+		.Ok(_) => t.Fail("expected maxBytes=0 rejection")
+		.Err(e) => t.Equal(e.code, ERR_INVALID_ARGUMENT)
+	}
+	match DecompressWithLimit(sample, -1) {
+		.Ok(_) => t.Fail("expected maxBytes=-1 rejection")
+		.Err(e) => t.Equal(e.code, ERR_INVALID_ARGUMENT)
+	}
+	match DecompressWithLimit(sample, -9223372036854775807) {
+		.Ok(_) => t.Fail("expected maxBytes=min rejection")
+		.Err(e) => t.Equal(e.code, ERR_INVALID_ARGUMENT)
+	}
+	match DecompressWithCapacity(sample, 0) {
+		.Ok(_) => t.Fail("expected capacity=0 rejection")
+		.Err(e) => t.Equal(e.code, ERR_INVALID_ARGUMENT)
+	}
+	match DecompressWithCapacity(sample, -64) {
+		.Ok(_) => t.Fail("expected capacity=-64 rejection")
+		.Err(e) => t.Equal(e.code, ERR_INVALID_ARGUMENT)
+	}
+	let empty: List[U8] = []
+	match DecompressWithLimit(empty, 0) {
+		.Ok(_) => t.Fail("expected maxBytes=0 rejection on empty input")
+		.Err(e) => t.Equal(e.code, ERR_INVALID_ARGUMENT)
+	}
+}
+
+@Test
+fun TestAdversarialZeroByteInputNoCrash(t: ^testing.Test) {
+	let empty: List[U8] = []
+	match Decompress(empty) {
+		.Ok(_) => t.Fail("expected error decompressing 0-byte input")
+		.Err(e) => t.Equal(e.code, ERR_CONTENT_SIZE_ERROR)
+	}
+	match DecompressWithLimit(empty, 1024) {
+		.Ok(_) => t.Fail("expected error decompressing 0-byte input with limit")
+		.Err(e) => t.Equal(e.code, ERR_CONTENT_SIZE_ERROR)
+	}
+	match DecompressWithCapacity(empty, 64) {
+		.Ok(_) => t.Fail("expected error decompressing 0-byte input with capacity")
+		.Err(e) => t.Equal(e.code, ERR_CONTENT_SIZE_ERROR)
+	}
+	match DecompressToString(empty) {
+		.Ok(_) => t.Fail("expected error decompressing 0-byte input to string")
+		.Err(e) => t.Equal(e.code, ERR_CONTENT_SIZE_ERROR)
+	}
+	if IsAvailable() {
+		// 0-byte legal frame decodes to an empty List/U8/String without crashing.
+		let frame = match Compress(empty) {
+			.Ok(f) => f
+			.Err(e) => {
+				t.Fail("Compress(empty) failed: " + e.ToString())
+				return
+			}
+		}
+		match DecompressWithLimit(frame, 1) {
+			.Ok(dec) => t.Equal(dec.Len(), 0)
+			.Err(e) => t.Fail("DecompressWithLimit(empty frame) failed: " + e.ToString())
+		}
+		match DecompressWithCapacity(frame, 1) {
+			.Ok(dec) => t.Equal(dec.Len(), 0)
+			.Err(e) => t.Fail("DecompressWithCapacity(empty frame) failed: " + e.ToString())
+		}
+		match DecompressToString(frame) {
+			.Ok(s) => t.Equal(s, "")
+			.Err(e) => t.Fail("DecompressToString(empty frame) failed: " + e.ToString())
+		}
+		// Streaming path also handles a legal 0-byte frame with unknown content size.
+		match CompressUnknownContentSize(empty, 3) {
+			.Ok(uf) => match DecompressWithLimit(uf, 1) {
+				.Ok(dec) => t.Equal(dec.Len(), 0)
+				.Err(e) => t.Fail("streaming empty frame failed: " + e.ToString())
+			}
+			.Err(e) => t.Fail("CompressUnknownContentSize(empty) failed: " + e.ToString())
+		}
+	}
+}
+
+@Test
+fun TestBackwardCompatibleStructLiterals(t: ^testing.Test) {
+	let err = ZstdError{
+		code: ERR_INVALID_ARGUMENT
+		rawCode: 7 as USize
+		message: "legacy literal"
+	}
+	t.Equal(err.code, ERR_INVALID_ARGUMENT)
+	t.Equal(err.rawCode, 7 as USize)
+	t.Equal(err.message, "legacy literal")
+	let loadErr = LoadError{ code: ERR_LIBRARY_NOT_FOUND; message: "legacy load literal" }
+	t.Equal(loadErr.code, ERR_LIBRARY_NOT_FOUND)
+	t.Equal(loadErr.message, "legacy load literal")
 }

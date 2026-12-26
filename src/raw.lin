@@ -196,6 +196,25 @@ pub type DCtxS = ffi.CVoid
 
 pub type CCtx = CCtxS
 pub type DCtx = DCtxS
+pub type DStream = DCtxS
+pub type CStreamS = ffi.CVoid
+pub type CStream = CStreamS
+
+/// C ABI streaming input buffer (`ZSTD_inBuffer`).
+@ReprC
+pub struct ZstdInBuffer {
+	pub src: ?*ffi.CVoid
+	pub size: USize
+	pub pos: USize
+}
+
+/// C ABI streaming output buffer (`ZSTD_outBuffer`).
+@ReprC
+pub struct ZstdOutBuffer {
+	pub dst: ?*ffi.CVoid
+	pub size: USize
+	pub pos: USize
+}
 
 /// Dynamically loaded C API function pointer table.
 pub struct Api {
@@ -262,17 +281,54 @@ fun LoadApiFromHandle(handle: *ffi.CVoid, path: String) -> ^Api ! LoadError {
 	})
 }
 
+// Literal-initialized loader state (see LIN_ISSUES.md #ISSUE-025/#ISSUE-029/#ISSUE-037):
+// the default API, retired handles and `Channel[Bool]` semaphore are all module globals
+// with literal initializers so dependency packages initialize them on 0.19.x.
 unsafe var gDefaultApi: ?^Api = .None
+// Retired handles stay mapped until process exit to eliminate hot-swap use-after-free.
+unsafe var gRetiredHandles: List[*ffi.CVoid] = []
+// Channel semaphore: token present means locked, empty means unlocked.
+let gLoadLock: Channel[Bool] = Channel[Bool].New(1)
+let gLoadReleaseSignal: Channel[Bool] = Channel[Bool].New(1)
 
-/// Loads the shared library (using cached default when `overridePath` is empty).
-pub fun LoadApi(overridePath: String) -> ^Api ! LoadError {
-	if overridePath == "" {
-		if let .Some(cached) = unsafe gDefaultApi {
-			return .Ok(cached)
+fun AcquireLoadLock() {
+	for true {
+		match gLoadLock.TrySend(true) {
+			.Ok => {
+				return
+			}
+			.Full => {
+				_ = <-gLoadReleaseSignal
+			}
+			.Closed => {
+				panic "dynamic loader lock channel closed"
+			}
 		}
 	}
-	let candidates = CandidateLibraryPaths(overridePath)
+}
+
+fun ReleaseLoadLock() {
+	_ = <-gLoadLock
+	_ = gLoadReleaseSignal.TrySend(true)
+}
+
+fun RetireHandleLocked(handle: *ffi.CVoid) {
+	unsafe {
+		gRetiredHandles.Push(handle)
+	}
+}
+
+fun ExactPathCandidates(path: String) -> List[String] {
+	let exact: List[String] = []
+	exact.Push(path)
+	exact
+}
+
+/// Caller must hold the loader lock.
+fun LoadApiFromCandidatesLocked(candidates: List[String]) -> ^Api ! LoadError {
 	var tried = ""
+	var openedAny = false
+	var lastErr: LoadError = LoadError.New(ERR_LIBRARY_NOT_FOUND, "no candidate libraries")
 	var i: I64 = 0
 	for i < candidates.Len() {
 		let cand = candidates[i]
@@ -281,38 +337,104 @@ pub fun LoadApi(overridePath: String) -> ^Api ! LoadError {
 		}
 		tried = tried + cand
 		if let .Some(handle) = DynOpen(cand) {
+			openedAny = true
 			match LoadApiFromHandle(handle, cand) {
 				.Ok(api) => {
-					if overridePath == "" {
-						unsafe {
-							gDefaultApi = .Some(api)
-						}
-					}
 					return .Ok(api)
 				}
 				.Err(err) => {
+					// Freshly opened handle failed symbol resolution: close it, never publish.
 					DynClose(handle)
-					return .Err(err)
+					lastErr = err
 				}
 			}
 		}
 		i += 1
 	}
-	.Err(LoadError.New(ERR_LIBRARY_NOT_FOUND, "unable to load zstd shared library (tried: " + tried + "); set LIN_ZSTD_LIB"))
+	if openedAny {
+		.Err(LoadError.New(ERR_SYMBOL_NOT_FOUND, "loaded library missing required symbols (tried: " + tried + "): " + lastErr.message))
+	} else {
+		.Err(LoadError.New(ERR_LIBRARY_NOT_FOUND, "unable to load zstd shared library (tried: " + tried + "); set LIN_ZSTD_LIB"))
+	}
+}
+
+/// Iterates `candidates`, loading the first shared library that resolves all required symbols.
+pub fun LoadApiFromCandidates(candidates: List[String]) -> ^Api ! LoadError {
+	AcquireLoadLock()
+	defer {
+		ReleaseLoadLock()
+	}
+	LoadApiFromCandidatesLocked(candidates)
+}
+
+/// Caller must hold the loader lock.
+fun LoadApiLocked(overridePath: String) -> ^Api ! LoadError {
+	if overridePath == "" {
+		if let .Some(cached) = unsafe gDefaultApi {
+			return .Ok(cached)
+		}
+		let api = try LoadApiFromCandidatesLocked(CandidateLibraryPaths(""))
+		unsafe {
+			gDefaultApi = .Some(api)
+		}
+		return .Ok(api)
+	}
+	LoadApiFromCandidatesLocked(ExactPathCandidates(overridePath))
+}
+
+/// Loads the shared library without touching the default cache.
+/// A non-empty `overridePath` is an explicit path: only that exact path is attempted.
+/// An empty `overridePath` reloads fresh from the default candidate paths.
+pub fun LoadApiUncached(overridePath: String) -> ^Api ! LoadError {
+	AcquireLoadLock()
+	defer {
+		ReleaseLoadLock()
+	}
+	if overridePath != "" {
+		return LoadApiFromCandidatesLocked(ExactPathCandidates(overridePath))
+	}
+	LoadApiFromCandidatesLocked(CandidateLibraryPaths(""))
+}
+
+/// Loads the shared library (using thread-safe cached default when `overridePath` is empty).
+pub fun LoadApi(overridePath: String) -> ^Api ! LoadError {
+	AcquireLoadLock()
+	defer {
+		ReleaseLoadLock()
+	}
+	LoadApiLocked(overridePath)
 }
 
 /// Explicitly loads the shared library from `path` and sets it as the default backend.
 pub fun LoadLibraryFrom(path: String) -> Unit ! LoadError {
-	let api = try LoadApi(path)
+	AcquireLoadLock()
+	defer {
+		ReleaseLoadLock()
+	}
+	// Always open a fresh uncached handle: explicit non-empty paths resolve exclusively
+	// to that path; empty path searches env/default candidates. The active API table is
+	// switched only after every required symbol resolves.
+	let candidates = if path != "" { ExactPathCandidates(path) } else { CandidateLibraryPaths("") }
+	let api = try LoadApiFromCandidatesLocked(candidates)
+	let prev = unsafe gDefaultApi
 	unsafe {
 		gDefaultApi = .Some(api)
+	}
+	if let .Some(old) = prev {
+		// Never dlclose a replaced handle while callers may still hold cached function
+		// pointers; retain it for process lifetime and let the OS reclaim at exit.
+		RetireHandleLocked(old.handle)
 	}
 	.Ok(.())
 }
 
 /// Returns `true` if a usable shared library can be loaded on this machine.
 pub fun IsAvailable() -> Bool {
-	match LoadApi("") {
+	AcquireLoadLock()
+	defer {
+		ReleaseLoadLock()
+	}
+	match LoadApiLocked("") {
 		.Ok(_) => true
 		.Err(_) => false
 	}
@@ -320,6 +442,10 @@ pub fun IsAvailable() -> Bool {
 
 /// Returns the loaded library path, or `""` if not loaded yet.
 pub fun LoadedLibraryPath() -> String {
+	AcquireLoadLock()
+	defer {
+		ReleaseLoadLock()
+	}
 	match unsafe gDefaultApi {
 		.Some(api) => api.path
 		.None => ""
@@ -408,5 +534,73 @@ def Api {
 	pub fun DecompressDCtx(self, dctx: ?*DCtx, dst: ?*ffi.CVoid, dstCapacity: USize, src: ?*ffi.CVoid, srcSize: USize) -> USize {
 		let f = self.decompressDCtx
 		unsafe f.Call(dctx, dst, dstCapacity, src, srcSize)
+	}
+}
+
+/// Lazily resolved streaming ABI symbols (kept out of `Api` so existing loader
+/// tables remain backward-compatible).
+struct StreamingApi {
+	initDStream: ffi.CFunc[(?*DStream) -> USize]
+	decompressStream: ffi.CFunc[(?*DStream, *ZstdOutBuffer, *ZstdInBuffer) -> USize]
+	createCStream: ffi.CFunc[() -> ?*CStream]
+	freeCStream: ffi.CFunc[(?*CStream) -> USize]
+	initCStream: ffi.CFunc[(?*CStream, I32) -> USize]
+	compressStream: ffi.CFunc[(?*CStream, *ZstdOutBuffer, *ZstdInBuffer) -> USize]
+	endStream: ffi.CFunc[(?*CStream, *ZstdOutBuffer) -> USize]
+}
+
+fun LoadStreamingApi(api: ^Api) -> StreamingApi ! LoadError {
+	let p0 = try RequireSym(api.Handle(), "ZSTD_initDStream")
+	let p1 = try RequireSym(api.Handle(), "ZSTD_decompressStream")
+	let p2 = try RequireSym(api.Handle(), "ZSTD_createCStream")
+	let p3 = try RequireSym(api.Handle(), "ZSTD_freeCStream")
+	let p4 = try RequireSym(api.Handle(), "ZSTD_initCStream")
+	let p5 = try RequireSym(api.Handle(), "ZSTD_compressStream")
+	let p6 = try RequireSym(api.Handle(), "ZSTD_endStream")
+	.Ok(StreamingApi{
+		initDStream: p0 as ffi.CFunc[(?*DStream) -> USize]
+		decompressStream: p1 as ffi.CFunc[(?*DStream, *ZstdOutBuffer, *ZstdInBuffer) -> USize]
+		createCStream: p2 as ffi.CFunc[() -> ?*CStream]
+		freeCStream: p3 as ffi.CFunc[(?*CStream) -> USize]
+		initCStream: p4 as ffi.CFunc[(?*CStream, I32) -> USize]
+		compressStream: p5 as ffi.CFunc[(?*CStream, *ZstdOutBuffer, *ZstdInBuffer) -> USize]
+		endStream: p6 as ffi.CFunc[(?*CStream, *ZstdOutBuffer) -> USize]
+	})
+}
+
+def StreamingApi {
+	pub fun InitDStream(self, dstream: ?*DStream) -> USize {
+		let f = self.initDStream
+		unsafe f.Call(dstream)
+	}
+
+	pub fun DecompressStream(self, dstream: ?*DStream, output: *ZstdOutBuffer, input: *ZstdInBuffer) -> USize {
+		let f = self.decompressStream
+		unsafe f.Call(dstream, output, input)
+	}
+
+	pub fun CreateCStream(self) -> ?*CStream {
+		let f = self.createCStream
+		unsafe f.Call()
+	}
+
+	pub fun FreeCStream(self, cstream: ?*CStream) -> USize {
+		let f = self.freeCStream
+		unsafe f.Call(cstream)
+	}
+
+	pub fun InitCStream(self, cstream: ?*CStream, level: I32) -> USize {
+		let f = self.initCStream
+		unsafe f.Call(cstream, level)
+	}
+
+	pub fun CompressStream(self, cstream: ?*CStream, output: *ZstdOutBuffer, input: *ZstdInBuffer) -> USize {
+		let f = self.compressStream
+		unsafe f.Call(cstream, output, input)
+	}
+
+	pub fun EndStream(self, cstream: ?*CStream, output: *ZstdOutBuffer) -> USize {
+		let f = self.endStream
+		unsafe f.Call(cstream, output)
 	}
 }
