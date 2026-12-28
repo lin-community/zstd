@@ -59,9 +59,9 @@ fun TestConstantsAndErrorHandling(t: ^testing.Test) {
 
 @Test
 fun TestLibraryPathResolution(t: ^testing.Test) {
-	let win = ResolveLibraryCandidates("C:\\custom\\zstd.dll", "libzstd.dll", "windows")
+	let win = ResolveLibraryCandidates(#"C:\custom\zstd.dll"#, "libzstd.dll", "windows")
 	t.Assert(win.Len() >= 3)
-	t.Equal(win[0], "C:\\custom\\zstd.dll")
+	t.Equal(win[0], #"C:\custom\zstd.dll"#)
 	t.Equal(win[1], "libzstd.dll")
 	t.Equal(win[2], "zstd.dll")
 
@@ -83,9 +83,9 @@ fun TestAvailabilityAndLoadError(t: ^testing.Test) {
 		t.Assert(LoadedLibraryPath().Len() > 0)
 	}
 
-	// CandidateLibraryPaths always prioritizes an explicit override path first.
+	// CandidateLibraryPaths returns exact override path with no fallback.
 	let cands = CandidateLibraryPaths("__custom_libzstd_path__")
-	t.Assert(cands.Len() >= 2)
+	t.Equal(cands.Len(), 1)
 	t.Equal(cands[0], "__custom_libzstd_path__")
 
 	// LoadError preserves code and message.
@@ -110,7 +110,9 @@ fun AssertBytesEqual(t: ^testing.Test, got: List[U8], want: List[U8]) {
 
 @Test
 fun TestVersionAndBounds(t: ^testing.Test) {
-	if !IsAvailable() { return }
+	if !IsAvailable() {
+		return
+	}
 
 	match VersionNumber() {
 		.Ok(num) => t.Assert(num >= 10300)
@@ -136,7 +138,9 @@ fun TestVersionAndBounds(t: ^testing.Test) {
 
 @Test
 fun TestOneShotRoundtripAndEmptyAndLargeData(t: ^testing.Test) {
-	if !IsAvailable() { return }
+	if !IsAvailable() {
+		return
+	}
 
 	// 1. Empty byte slice roundtrip
 	let empty: List[U8] = []
@@ -226,7 +230,9 @@ fun TestOneShotRoundtripAndEmptyAndLargeData(t: ^testing.Test) {
 
 @Test
 fun TestReusableCompressorAndDecompressor(t: ^testing.Test) {
-	if !IsAvailable() { return }
+	if !IsAvailable() {
+		return
+	}
 
 	let comp = match Compressor.NewWithLevel(1) {
 		.Ok(c) => c
@@ -250,7 +256,12 @@ fun TestReusableCompressorAndDecompressor(t: ^testing.Test) {
 	t.Assert(!decomp.IsClosed())
 
 	// Reuse the same contexts across multiple payloads and levels.
-	let inputs: List[String] = ["", "short", "The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog.", "Lin + libzstd reusable CCtx/DCtx roundtrip test!"]
+	let inputs: List[String] = [
+		"",
+		"short",
+		"The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog.",
+		"Lin + libzstd reusable CCtx/DCtx roundtrip test!",
+	]
 	var i: I64 = 0
 	for i < inputs.Len() {
 		comp.SetLevel(i as I32 + 1)
@@ -307,7 +318,9 @@ fun TestReusableCompressorAndDecompressor(t: ^testing.Test) {
 
 @Test
 fun TestInvalidCompressedDataErrors(t: ^testing.Test) {
-	if !IsAvailable() { return }
+	if !IsAvailable() {
+		return
+	}
 
 	// Empty input
 	let empty: List[U8] = []
@@ -549,7 +562,9 @@ fun TestLoadLibraryFromExplicitSymbolMissPreservesLoadedState(t: ^testing.Test) 
 
 @Test
 fun TestReplacedDefaultApiRemainsCallable(t: ^testing.Test) {
-	if !IsAvailable() { return }
+	if !IsAvailable() {
+		return
+	}
 	let oldApi = match LoadApi("") {
 		.Ok(api) => api
 		.Err(e) => {
@@ -661,7 +676,9 @@ fun TestConcurrentLoaderOperationsRaceSafe(t: ^testing.Test) {
 
 /// Frame header with 8-byte `Frame_Content_Size = 4 GiB` (magic + FCS_flag=3 | singleSegment).
 fun ForgedFrameHeader4GiB() -> List[U8] {
-	let header: List[U8] = [0x28, 0xB5, 0x2F, 0xFD, 0xE0, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00]
+	let header: List[U8] = [
+		0x28, 0xB5, 0x2F, 0xFD, 0xE0, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+	]
 	header
 }
 

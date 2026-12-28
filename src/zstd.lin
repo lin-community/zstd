@@ -36,7 +36,9 @@ fun ZstdErrFromCode(api: ^Api, rawCode: USize) -> ZstdError {
 /// Copies the UTF-8 bytes of `s` into a fresh `List[U8]` without an intermediate C string.
 fun StringToBytes(s: String) -> List[U8] {
 	let n = s.Len()
-	if n <= 0 { return List[U8].New() }
+	if n <= 0 {
+		return List[U8].New()
+	}
 	let out = List[U8].WithCapacity(n)
 	out.AppendSlice(s.Bytes())
 	out
@@ -47,22 +49,28 @@ fun StringToBytes(s: String) -> List[U8] {
 /// loading the native library or allocating output memory.
 fun ParseFrameHeader(src: List[U8]) -> FrameHeaderInfo {
 	let n = src.Len()
-	if n < 4 { return .Invalid }
+	if n < 4 {
+		return .Invalid
+	}
 	let bytes = src[0..n]
 	let magic = match bits.ReadU32LE(bytes, 0) {
 		.Some(v) => v
 		.None => return .Invalid
 	}
 	if magic != MAGICNUMBER as U32 {
-		let skipMasked = magic as U64 & MAGIC_SKIPPABLE_MASK as U64
-		if skipMasked == MAGIC_SKIPPABLE_START as U64 { return .Unknown }
+		let skipMasked = (magic as U64) & (MAGIC_SKIPPABLE_MASK as U64)
+		if skipMasked == MAGIC_SKIPPABLE_START as U64 {
+			return .Unknown
+		}
 		return .Invalid
 	}
-	if n < 5 { return .Invalid }
+	if n < 5 {
+		return .Invalid
+	}
 	let desc = src[4]
-	let fcsFlag = desc >> 6 & 3 as U8
-	let singleSegment = desc & 0x20 != 0
-	let dictIdFlag = desc & 3 as U8
+	let fcsFlag = (desc >> 6) & (3 as U8)
+	let singleSegment = (desc & 0x20) != 0
+	let dictIdFlag = desc & (3 as U8)
 	var pos: I64 = 5
 	if !singleSegment {
 		pos += 1
@@ -76,13 +84,17 @@ fun ParseFrameHeader(src: List[U8]) -> FrameHeaderInfo {
 	}
 	if fcsFlag == 0 {
 		if singleSegment {
-			if n < pos + 1 { return .Invalid }
+			if n < pos + 1 {
+				return .Invalid
+			}
 			return .Known(src[pos] as U64)
 		}
 		return .Unknown
 	}
 	if fcsFlag == 1 {
-		if n < pos + 2 { return .Invalid }
+		if n < pos + 2 {
+			return .Invalid
+		}
 		let raw = match bits.ReadU16LE(bytes, pos) {
 			.Some(v) => v
 			.None => return .Invalid
@@ -90,14 +102,18 @@ fun ParseFrameHeader(src: List[U8]) -> FrameHeaderInfo {
 		return .Known(raw as U64 + 256u64)
 	}
 	if fcsFlag == 2 {
-		if n < pos + 4 { return .Invalid }
+		if n < pos + 4 {
+			return .Invalid
+		}
 		let raw = match bits.ReadU32LE(bytes, pos) {
 			.Some(v) => v
 			.None => return .Invalid
 		}
 		return .Known(raw as U64)
 	}
-	if n < pos + 8 { return .Invalid }
+	if n < pos + 8 {
+		return .Invalid
+	}
 	let raw = match bits.ReadU64LE(bytes, pos) {
 		.Some(v) => v
 		.None => return .Invalid
@@ -119,7 +135,10 @@ fun ValidateDecodeBudget(src: List[U8], maxBytes: I64) -> FrameHeaderInfo ! Zstd
 		}
 		.Known(size) => {
 			if size > maxBytes as U64 {
-				return .Err(ZstdError.New(ERR_DECOMPRESS_LIMIT, "zstd frame content size exceeds decompression limit of " + maxBytes.ToString() + " bytes"))
+				return .Err(ZstdError.New(
+					ERR_DECOMPRESS_LIMIT,
+					"zstd frame content size exceeds decompression limit of " + maxBytes.ToString() + " bytes",
+				))
 			}
 		}
 		.Unknown => {}
@@ -138,7 +157,9 @@ fun ContentSizeToCapacity(size: U64) -> I64 ! ZstdError {
 fun CompressWithApi(api: ^Api, cctx: ?*CCtx, src: List[U8], level: I32) -> List[U8] ! ZstdError {
 	let srcLen = src.Len()
 	let bound = api.CompressBound(srcLen as USize)
-	if api.IsError(bound) != 0 { return .Err(ZstdErrFromCode(api, bound)) }
+	if api.IsError(bound) != 0 {
+		return .Err(ZstdErrFromCode(api, bound))
+	}
 	var dstCap = bound as I64
 	if dstCap <= 0 {
 		dstCap = 1
@@ -182,7 +203,9 @@ fun CompressWithApi(api: ^Api, cctx: ?*CCtx, src: List[U8], level: I32) -> List[
 		}
 	}
 
-	if api.IsError(written) != 0 { return .Err(ZstdErrFromCode(api, written)) }
+	if api.IsError(written) != 0 {
+		return .Err(ZstdErrFromCode(api, written))
+	}
 	let writtenLen = written as I64
 	if writtenLen < 0 || writtenLen > dstCap {
 		return .Err(ZstdError.New(ERR_ZSTD_FAILURE, "zstd compression returned an invalid output size"))
@@ -206,11 +229,13 @@ fun CompressUnknownContentSizeWithApi(api: ^Api, src: List[U8], level: I32) -> L
 		_ = streamApi.FreeCStream(csOpt)
 	}
 	let initRc = streamApi.InitCStream(csOpt, level)
-	if api.IsError(initRc) != 0 { return .Err(ZstdErrFromCode(api, initRc)) }
+	if api.IsError(initRc) != 0 {
+		return .Err(ZstdErrFromCode(api, initRc))
+	}
 
 	let srcLen = src.Len()
 	let srcSlice = src[0..srcLen]
-	var out: List[U8] = List[U8].WithCapacity(256)
+	let out: List[U8] = List[U8].WithCapacity(256)
 	var finished = false
 	var guard: I64 = 0
 	fixed (srcSlice) {
@@ -258,7 +283,9 @@ fun CompressUnknownContentSizeWithApi(api: ^Api, src: List[U8], level: I32) -> L
 			}
 			// SAFETY: buffer capacity is pre-allocated and all elements up to the new length are written before read.
 			unsafe out.SetLen(oldLen + produced)
-			if api.IsError(rc) != 0 { return .Err(ZstdErrFromCode(api, rc)) }
+			if api.IsError(rc) != 0 {
+				return .Err(ZstdErrFromCode(api, rc))
+			}
 			if inBuf.pos >= inBuf.size && rc == 0 {
 				finished = true
 			} else if inBuf.pos == prevIn && produced == 0 {
@@ -328,7 +355,9 @@ fun DecompressWithApiCapacity(api: ^Api, dctx: ?*DCtx, src: List[U8], dstCap: I6
 				}
 			}
 		}
-		if api.IsError(written) != 0 { return .Err(ZstdErrFromCode(api, written)) }
+		if api.IsError(written) != 0 {
+			return .Err(ZstdErrFromCode(api, written))
+		}
 		if written != 0 {
 			return .Err(ZstdError.New(ERR_ZSTD_FAILURE, "zstd produced output for a zero-capacity frame"))
 		}
@@ -353,7 +382,9 @@ fun DecompressWithApiCapacity(api: ^Api, dctx: ?*DCtx, src: List[U8], dstCap: I6
 			}
 		}
 	}
-	if api.IsError(written) != 0 { return .Err(ZstdErrFromCode(api, written)) }
+	if api.IsError(written) != 0 {
+		return .Err(ZstdErrFromCode(api, written))
+	}
 	let writtenLen = written as I64
 	if writtenLen < 0 || writtenLen > dstCap {
 		return .Err(ZstdError.New(ERR_ZSTD_FAILURE, "zstd decompression returned an invalid output size"))
@@ -392,10 +423,12 @@ fun DecompressUnknownWithApi(api: ^Api, dctx: ?*DCtx, src: List[U8], maxBytes: I
 		}
 	}
 	let initRc = streamApi.InitDStream(ctxOpt)
-	if api.IsError(initRc) != 0 { return .Err(ZstdErrFromCode(api, initRc)) }
+	if api.IsError(initRc) != 0 {
+		return .Err(ZstdErrFromCode(api, initRc))
+	}
 
 	let initialCap = if maxBytes < 4096 { maxBytes } else { 4096 }
-	var out: List[U8] = List[U8].WithCapacity(initialCap)
+	let out: List[U8] = List[U8].WithCapacity(initialCap)
 	let srcSlice = src[0..srcLen]
 	var frameDone = false
 	fixed (srcSlice) {
@@ -411,9 +444,16 @@ fun DecompressUnknownWithApi(api: ^Api, dctx: ?*DCtx, src: List[U8], maxBytes: I
 			let oldLen = out.Len()
 			let remaining = maxBytes - oldLen
 			if remaining < 0 {
-				return .Err(ZstdError.New(ERR_DECOMPRESS_LIMIT, "zstd decompressed output exceeds limit of " + maxBytes.ToString() + " bytes"))
+				return .Err(ZstdError.New(
+					ERR_DECOMPRESS_LIMIT,
+					"zstd decompressed output exceeds limit of " + maxBytes.ToString() + " bytes",
+				))
 			}
-			let probe = if remaining + 1 < STREAM_CHUNK_BYTES { remaining + 1 } else { STREAM_CHUNK_BYTES }
+			let probe = if remaining + 1 < STREAM_CHUNK_BYTES {
+				remaining + 1
+			} else {
+				STREAM_CHUNK_BYTES
+			}
 			if out.Cap() - oldLen < probe {
 				out.Reserve(probe)
 			}
@@ -440,9 +480,14 @@ fun DecompressUnknownWithApi(api: ^Api, dctx: ?*DCtx, src: List[U8], maxBytes: I
 			}
 			// SAFETY: buffer capacity is pre-allocated and all elements up to the new length are written before read.
 			unsafe out.SetLen(oldLen + produced)
-			if api.IsError(rc) != 0 { return .Err(ZstdErrFromCode(api, rc)) }
+			if api.IsError(rc) != 0 {
+				return .Err(ZstdErrFromCode(api, rc))
+			}
 			if out.Len() > maxBytes {
-				return .Err(ZstdError.New(ERR_DECOMPRESS_LIMIT, "zstd decompressed output exceeds limit of " + maxBytes.ToString() + " bytes"))
+				return .Err(ZstdError.New(
+					ERR_DECOMPRESS_LIMIT,
+					"zstd decompressed output exceeds limit of " + maxBytes.ToString() + " bytes",
+				))
 			}
 			if rc == 0 {
 				if inBuf.pos < inBuf.size {
@@ -459,11 +504,20 @@ fun DecompressUnknownWithApi(api: ^Api, dctx: ?*DCtx, src: List[U8], maxBytes: I
 	.Ok(out)
 }
 
-fun DecompressWithPrevalidatedApi(api: ^Api, dctx: ?*DCtx, src: List[U8], info: FrameHeaderInfo, maxBytes: I64) -> List[U8] ! ZstdError {
+fun DecompressWithPrevalidatedApi(
+	api: ^Api,
+	dctx: ?*DCtx,
+	src: List[U8],
+	info: FrameHeaderInfo,
+	maxBytes: I64,
+) -> List[U8] ! ZstdError {
 	match info {
 		.Known(size) => {
 			if size > maxBytes as U64 {
-				return .Err(ZstdError.New(ERR_DECOMPRESS_LIMIT, "zstd frame content size exceeds decompression limit of " + maxBytes.ToString() + " bytes"))
+				return .Err(ZstdError.New(
+					ERR_DECOMPRESS_LIMIT,
+					"zstd frame content size exceeds decompression limit of " + maxBytes.ToString() + " bytes",
+				))
 			}
 			let capacity = try ContentSizeToCapacity(size)
 			DecompressWithApiCapacity(api, dctx, src, capacity)
@@ -509,7 +563,9 @@ pub fun CompressBound(srcSize: I64) -> I64 ! ZstdError {
 	}
 	let api = try LoadZstdApi("")
 	let bound = api.CompressBound(srcSize as USize)
-	if api.IsError(bound) != 0 { return .Err(ZstdErrFromCode(api, bound)) }
+	if api.IsError(bound) != 0 {
+		return .Err(ZstdErrFromCode(api, bound))
+	}
 	.Ok(bound as I64)
 }
 
@@ -582,7 +638,9 @@ pub fun DecompressWithCapacity(src: List[U8], maxDstSize: I64) -> List[U8] ! Zst
 pub fun DecompressToString(src: List[U8]) -> String ! ZstdError {
 	let bytes = try Decompress(src)
 	let n = bytes.Len()
-	if n == 0 { return .Ok("") }
+	if n == 0 {
+		return .Ok("")
+	}
 	.Ok(String.FromBytes(bytes[0..n]))
 }
 
@@ -769,7 +827,9 @@ def Decompressor {
 	pub fun DecompressToString(self, src: List[U8]) -> String ! ZstdError {
 		let bytes = try self.Decompress(src)
 		let n = bytes.Len()
-		if n == 0 { return .Ok("") }
+		if n == 0 {
+			return .Ok("")
+		}
 		.Ok(String.FromBytes(bytes[0..n]))
 	}
 
