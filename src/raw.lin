@@ -140,15 +140,15 @@ pub const BLOCKSIZE_MAX: I32 = 131072
 pub const CONTENTSIZE_UNKNOWN: U64 = 0xFFFFFFFFFFFFFFFF
 pub const CONTENTSIZE_ERROR: U64 = 0xFFFFFFFFFFFFFFFE
 
-pub type CCtxS = ffi.CVoid
+pub alias CCtxS = ffi.CVoid
 
-pub type DCtxS = ffi.CVoid
+pub alias DCtxS = ffi.CVoid
 
-pub type CCtx = CCtxS
-pub type DCtx = DCtxS
-pub type DStream = DCtxS
-pub type CStreamS = ffi.CVoid
-pub type CStream = CStreamS
+pub alias CCtx = CCtxS
+pub alias DCtx = DCtxS
+pub alias DStream = DCtxS
+pub alias CStreamS = ffi.CVoid
+pub alias CStream = CStreamS
 
 /// C ABI streaming input buffer (`ZSTD_inBuffer`).
 @ReprC
