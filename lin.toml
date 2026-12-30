@@ -8,4 +8,4 @@ description_zh = "基于动态加载的 Lin 语言 Zstandard (libzstd) 绑定与
 license = "Apache-2.0"
 
 [dependencies]
-"lin-community/dynload" = ">=0.1.5"
+"lin-community/dynload" = ">=0.1.7"
