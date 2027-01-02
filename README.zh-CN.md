@@ -73,7 +73,7 @@ brew install zstd
 
 ```toml
 [dependencies]
-"lin-community/zstd" = "0.1.3"
+"lin-community/zstd" = "^0.1.6"
 ```
 
 示例：
